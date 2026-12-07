@@ -1,0 +1,738 @@
+#!/usr/bin/env node
+/**
+ * agent-mesh gateway
+ * 统一门面：任何 agent / 脚本用一条 HTTP 协议，指挥本机或远端机器上的任意 agent。
+ *
+ * 设计要点
+ * - 单文件、零依赖（Node 18+，仅用内置模块）。
+ * - 每个 agent 一个适配器：opencode(HTTP) / hermes(CLI) / codex(CLI) / dsh(CLI)。
+ * - 本机 agent 直接执行；`remote/agent` 形式转发到另一台机器的 gateway，再轮询取回结果。
+ * - 任务结果落盘 data/tasks/<id>.json，重启后仍可查最近任务。
+ * - 鉴权：Bearer token；未配置 token 时只允许本机回环地址。
+ *
+ * 启动：node gateway.mjs [--port 4317] [--host 127.0.0.1]
+ */
+import http from 'node:http';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = process.env.AGENT_MESH_CONFIG || path.join(ROOT, 'agents.json');
+const DATA_DIR = path.join(ROOT, 'data');
+const TASKS_DIR = path.join(DATA_DIR, 'tasks');
+const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
+fs.mkdirSync(TASKS_DIR, { recursive: true });
+
+const VERSION = '0.1.0';
+const START_AT = Date.now();
+const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+
+const MACHINE = cfg.machine || os.hostname();
+function argValue(name, fallback) {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+}
+const PORT = Number(argValue('--port', process.env.AGENT_MESH_PORT || cfg.port || 4317));
+const HOST = argValue('--host', process.env.AGENT_MESH_HOST || cfg.host || '127.0.0.1');
+const TOKEN = process.env.AGENT_MESH_TOKEN ?? cfg.token ?? '';
+const DEFAULT_TIMEOUT = Number(cfg.defaultTimeoutMs || 30 * 60 * 1000);
+const MAX_BODY = 2 * 1024 * 1024;
+
+// DSH 桌面进程里设置的 key 可能没有导出到当前 shell；从用户级环境变量补一份。
+function loadUserEnv(names) {
+  if (process.platform !== 'win32') return;
+  for (const name of names) {
+    if (process.env[name]) continue;
+    try {
+      const out = execSync(`reg query "HKCU\\Environment" /v ${name}`, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      });
+      const m = out.match(new RegExp(name + '\\s+REG_(?:SZ|EXPAND_SZ)\\s+(.+)', 'i'));
+      if (m) process.env[name] = m[1].trim();
+    } catch {
+      /* not set */
+    }
+  }
+}
+loadUserEnv(['OPENCODE_GO_API_KEY', 'APIYI_API_KEY', 'H3_API_TOKEN', 'DEEPSEEK_API_KEY']);
+
+const tasks = new Map();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nowIso = () => new Date().toISOString();
+const log = (...args) => console.log(nowIso(), '[gateway]', ...args);
+
+// ---------------------------------------------------------------- utilities
+
+function newTaskId() {
+  return 't_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
+}
+
+function saveTask(t) {
+  try {
+    fs.writeFileSync(path.join(TASKS_DIR, t.id + '.json'), JSON.stringify(t, null, 2), 'utf8');
+  } catch (e) {
+    log('saveTask failed', t.id, e.message);
+  }
+}
+
+function publicTask(t) {
+  return {
+    id: t.id,
+    agent: t.agent,
+    from: t.from || null,
+    status: t.status,
+    message: t.message,
+    session: t.session || null,
+    waitTurn: t.waitTurn ?? null,
+    cwd: t.cwd || null,
+    createdAt: t.createdAt,
+    startedAt: t.startedAt || null,
+    finishedAt: t.finishedAt || null,
+    durationMs: t.durationMs || null,
+    result: t.result || null,
+    error: t.error || null,
+    remoteTaskId: t.remoteTaskId || null,
+  };
+}
+
+function loadRecentTasks(limit = 80) {
+  let files = [];
+  try {
+    files = fs
+      .readdirSync(TASKS_DIR)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => ({ f, m: fs.statSync(path.join(TASKS_DIR, f)).mtimeMs }))
+      .sort((a, b) => b.m - a.m)
+      .slice(0, limit);
+  } catch {
+    return;
+  }
+  for (const { f } of files.reverse()) {
+    try {
+      const t = JSON.parse(fs.readFileSync(path.join(TASKS_DIR, f), 'utf8'));
+      if (t && t.id) tasks.set(t.id, t);
+    } catch {
+      /* ignore corrupt */
+    }
+  }
+}
+
+function isLoopback(req) {
+  const a = req.socket.remoteAddress || '';
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+
+// 看板与数据接口允许用 ?token= 鉴权，方便浏览器直接打开（浏览器不会带 Authorization 头）。
+function webAuthorized(req, url) {
+  if (authorized(req)) return true;
+  const t = url.searchParams.get('token');
+  return Boolean(TOKEN) && t === TOKEN;
+}
+
+// 看板数据：以磁盘上的任务文件为准，再用内存里的实时状态覆盖（内存里的 running 更新）。
+function readAllTasks(limit = 500) {
+  const out = new Map();
+  try {
+    const files = fs
+      .readdirSync(TASKS_DIR)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        try {
+          return { f, m: fs.statSync(path.join(TASKS_DIR, f)).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.m - a.m)
+      .slice(0, limit);
+    for (const { f } of files.reverse()) {
+      try {
+        const t = JSON.parse(fs.readFileSync(path.join(TASKS_DIR, f), 'utf8'));
+        if (t && t.id) out.set(t.id, t);
+      } catch {
+        /* ignore corrupt */
+      }
+    }
+  } catch {
+    /* no data dir yet */
+  }
+  for (const t of tasks.values()) out.set(t.id, t);
+  return [...out.values()]
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+    .slice(0, limit);
+}
+
+function authorized(req) {
+  if (!TOKEN) return isLoopback(req);
+  const h = req.headers.authorization || '';
+  return h === `Bearer ${TOKEN}`;
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj, null, 2);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (e) {
+        reject(new Error('invalid JSON body: ' + e.message));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function jfetch(url, { method = 'GET', body, headers = {}, timeoutMs = DEFAULT_TIMEOUT } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      method,
+      headers: { 'content-type': 'application/json', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctl.signal,
+    });
+    const text = await r.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${url}: ${text.slice(0, 400)}`);
+    return json ?? text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin } = {}) {
+  return new Promise((resolve) => {
+    let p;
+    try {
+      p = spawn(cmd, args, {
+        cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
+        env: { ...process.env, ...(env || {}) },
+        windowsHide: true,
+      });
+    } catch (e) {
+      return resolve({ code: -1, stdout: '', stderr: String(e.message || e) });
+    }
+    let out = '';
+    let err = '';
+    let settled = false;
+    const finish = (code, extra = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: out, stderr: err + extra });
+    };
+    const timer = setTimeout(() => {
+      try {
+        p.kill();
+      } catch {}
+      finish(-1, '\n[gateway] timeout after ' + timeoutMs + 'ms');
+    }, timeoutMs);
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (err += d));
+    p.on('error', (e) => finish(-1, '\n[gateway] spawn error: ' + e.message));
+    p.on('close', (code) => finish(code ?? -1));
+    if (stdin !== undefined) {
+      try {
+        p.stdin.write(String(stdin));
+        p.stdin.end();
+      } catch {}
+    } else {
+      try {
+        p.stdin.end();
+      } catch {}
+    }
+  });
+}
+
+// ---------------------------------------------------------------- adapters
+
+const OPENCODE_DEFAULT_PORT = 4096;
+
+function opencodeBase(a) {
+  return `http://${a.host || '127.0.0.1'}:${a.port || OPENCODE_DEFAULT_PORT}`;
+}
+
+async function opencodeSend(a, task) {
+  const base = opencodeBase(a);
+  let sessionId = task.session || null;
+  if (!sessionId) {
+    const created = await jfetch(`${base}/api/session`, {
+      method: 'POST',
+      timeoutMs: 30000,
+      body: {
+        title: 'mesh: ' + String(task.message).replace(/\s+/g, ' ').slice(0, 60),
+        ...(task.cwd ? { location: { directory: task.cwd } } : {}),
+      },
+    });
+    sessionId = created?.data?.id || created?.id;
+    if (!sessionId) throw new Error('opencode: create session returned no id');
+  }
+  const body = { parts: [{ type: 'text', text: String(task.message) }] };
+  if (task.model) body.model = task.model;
+  else if (a.model) body.model = a.model;
+  if (a.agent) body.agent = a.agent;
+  const res = await jfetch(`${base}/session/${sessionId}/message`, {
+    method: 'POST',
+    body,
+    timeoutMs: task.timeoutMs,
+  });
+  const text = (res?.parts || [])
+    .filter((p) => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+    .trim();
+  return {
+    sessionId,
+    text,
+    meta: {
+      model: res?.info?.modelID,
+      provider: res?.info?.providerID,
+      cost: res?.info?.cost,
+      tokens: res?.info?.tokens,
+      finish: res?.info?.finish,
+    },
+  };
+}
+
+async function opencodeSessions(a, limit = 20) {
+  const base = opencodeBase(a);
+  const res = await jfetch(`${base}/api/session?limit=${limit}&order=desc`, { timeoutMs: 15000 });
+  return (res?.data || []).map((s) => ({
+    id: s.id,
+    title: s.title,
+    agent: s.agent,
+    model: s.model,
+    directory: s.location?.directory || null,
+    created: s.time?.created || null,
+    updated: s.time?.updated || null,
+  }));
+}
+
+async function hermesSend(a, task) {
+  const cmd = a.command || 'hermes';
+  const qfile = path.join(TASKS_DIR, task.id + '.query.txt');
+  fs.writeFileSync(qfile, String(task.message), 'utf8');
+  const args = ['chat', '--query-file', qfile, '--oneshot', '-Q'];
+  if (task.session) {
+    args.push('--resume', String(task.session));
+  } else {
+    // 新建会话时显式指定 source：Hermes 默认把 headless 一次性运行标成 source=oneshot，
+    // 而 oneshot 在 INTERNAL_LISTING_SOURCES 里，桌面版默认列表（Chats/项目树）会隐藏它。
+    // 显式 --source cli 让它在桌面版作为普通会话出现（Hermes 还会自动生成标题）。
+    args.push('--source', a.source || 'cli');
+  }
+  const cwd = task.cwd || a.cwd;
+  if (cwd) args.push('--in', cwd);
+  const model = task.model || a.model;
+  if (model) args.push('-m', model);
+  try {
+    const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs });
+    if (r.code !== 0) {
+      throw new Error(`hermes exit ${r.code}: ${String(r.stderr || r.stdout).slice(-800)}`);
+    }
+    const sm = String(r.stderr || '').match(/session_id:\s*([A-Za-z0-9_-]+)/);
+    return {
+      sessionId: task.session || (sm ? sm[1] : null),
+      text: String(r.stdout || '').trim(),
+      meta: { stderr: String(r.stderr || '').slice(-2000) },
+    };
+  } finally {
+    fs.rmSync(qfile, { force: true });
+  }
+}
+
+async function codexSend(a, task) {
+  const cmd = a.command || 'codex';
+  const outFile = path.join(TASKS_DIR, task.id + '.last.txt');
+  const args = ['exec', '--skip-git-repo-check', '-o', outFile];
+  if (task.session) args.push('resume', String(task.session));
+  args.push('-');
+  const cwd = task.cwd || a.cwd;
+  const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs, stdin: task.message });
+  let text = '';
+  try {
+    if (fs.existsSync(outFile)) text = fs.readFileSync(outFile, 'utf8').trim();
+  } catch {}
+  fs.rmSync(outFile, { force: true });
+  if (!text) text = String(r.stdout || '').trim();
+  if (r.code !== 0) throw new Error(`codex exit ${r.code}: ${String(r.stderr || '').slice(-800)}`);
+  const sm = String(r.stderr || '').match(/session id:\s*([0-9a-f-]{16,})/i);
+  const sessionId = task.session || (sm ? sm[1] : null);
+  // 让 Codex 桌面版能列出这条会话（否则 source='exec' 被 thread/list 白名单挡掉）。
+  const visible = sessionId ? await markCodexThreadVisible(sessionId) : { ok: false, reason: 'no session id' };
+  if (visible && !visible.ok) log('codex visibility failed', sessionId, visible.reason);
+  return {
+    sessionId,
+    text,
+    meta: { stderr: String(r.stderr || '').slice(-2000), codexVisible: visible },
+  };
+}
+
+// Codex 桌面版调用 app-server 的 thread/list 时，内部 SQL 把来源写死为
+// source IN ('cli','vscode','{"custom":"atlas"}','{"custom":"chatgpt"}')，
+// 所以 `codex exec` 写入的 source='exec' 会话不会出现在桌面列表里。
+// 这里把它改标成 cli 并刷新 updated_at，让桌面下次同步 catalog 时能列出并接着聊。
+async function markCodexThreadVisible(threadId) {
+  if (!threadId) return { ok: false, reason: 'no thread id' };
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  const dbPath = path.join(home, '.codex', 'state_5.sqlite');
+  if (!fs.existsSync(dbPath)) return { ok: false, reason: 'state_5.sqlite not found' };
+  let mod;
+  try {
+    mod = await import('node:sqlite');
+  } catch (e) {
+    return { ok: false, reason: 'node:sqlite unavailable: ' + String(e.message || e) };
+  }
+  const db = new mod.DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const row = db.prepare('SELECT id, source FROM threads WHERE id = ?').get(threadId);
+    if (!row) return { ok: false, reason: 'thread not found' };
+    const now = Math.floor(Date.now() / 1000);
+    db.prepare("UPDATE threads SET source = 'cli', updated_at = ? WHERE id = ?").run(now, threadId);
+    return { ok: true, was: row.source || null, now: 'cli' };
+  } catch (e) {
+    return { ok: false, reason: String(e.message || e) };
+  } finally {
+    try {
+      db.close();
+    } catch {}
+  }
+}
+
+async function dshSend(a, task) {
+  // 续接已有会话：优先走桌面宿主里的投递口（dsh-mesh-inject 插件）。
+  // CLI 的 `headless --session-id` 只能续 headless 自己建的会话，桌面会话跑在
+  // cordis preset 下会被一次性 runner 拒绝；宿主的 sessionController.prompt 不挑 preset。
+  if (task.session && a.injectUrl) {
+    const wantWait = task.waitTurn !== false && a.injectWait !== false;
+    try {
+      const res = await jfetch(a.injectUrl, {
+        method: 'POST',
+        timeoutMs: Math.min((Number(task.timeoutMs) || 300000) + 30000, 3600000),
+        body: {
+          sessionId: String(task.session),
+          message: String(task.message),
+          mode: 'queue',
+          wait: wantWait,
+          timeoutMs: Number(task.timeoutMs) || 300000,
+        },
+      });
+      return {
+        sessionId: String(task.session),
+        text:
+          res?.text ||
+          (wantWait
+            ? `已投递到 DSH 会话 ${task.session}，但没有取到回复${res?.waitTimeout ? '（等待超时）' : ''}`
+            : `已投递到 DSH 会话 ${task.session}（requestId=${res?.requestId || '?'}）`),
+        meta: {
+          injected: true,
+          waited: wantWait,
+          waitTimeout: res?.waitTimeout ?? null,
+          waitError: res?.waitError ?? null,
+          injectUrl: a.injectUrl,
+          requestId: res?.requestId || null,
+        },
+      };
+    } catch (e) {
+      log('dsh inject failed, falling back to headless:', String(e?.message || e));
+    }
+  }
+
+  if (!a.exe || !a.cliPath) {
+    throw new Error(
+      'dsh adapter needs "exe" and "cliPath" in agents.json (see agents.example.json)',
+    );
+  }
+  const exe = a.exe;
+  const cliPath = a.cliPath;
+  const args = ['--expose-internals', cliPath];
+  if (a.profile) args.push('--profile', a.profile);
+  args.push('headless');
+  if (task.session) args.push('--session-id', String(task.session));
+  if (a.approvalPolicy) args.push('--approval-policy', a.approvalPolicy);
+  args.push('-');
+  const r = await runProc(exe, args, {
+    cwd: task.cwd || a.cwd,
+    timeoutMs: task.timeoutMs,
+    stdin: task.message,
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+  });
+  if (r.code !== 0) throw new Error(`dsh exit ${r.code}: ${String(r.stderr || '').slice(-800)}`);
+  return { sessionId: task.session || null, text: String(r.stdout || '').trim(), meta: { stderr: String(r.stderr || '').slice(-2000) } };
+}
+
+const ADAPTERS = {
+  opencode: opencodeSend,
+  hermes: hermesSend,
+  codex: codexSend,
+  dsh: dshSend,
+};
+
+// ---------------------------------------------------------------- dispatch
+
+function splitAgentId(id) {
+  const s = String(id || '');
+  const i = s.indexOf('/');
+  if (i < 0) return { remote: null, agent: s };
+  return { remote: s.slice(0, i), agent: s.slice(i + 1) };
+}
+
+async function dispatchTask(task) {
+  task.status = 'running';
+  task.startedAt = nowIso();
+  saveTask(task);
+  log('task start', task.id, task.agent);
+  try {
+    const { remote, agent } = splitAgentId(task.agent);
+    if (remote) {
+      await forwardRemote(task, remote, agent);
+    } else {
+      const a = cfg.agents?.[agent];
+      if (!a) throw new Error(`unknown agent "${agent}"`);
+      const run = ADAPTERS[a.type];
+      if (!run) throw new Error(`unsupported agent type "${a.type}" for "${agent}"`);
+      const out = await run(a, task);
+      task.result = out;
+      if (out?.sessionId) task.session = out.sessionId;
+      task.status = 'done';
+    }
+  } catch (e) {
+    task.status = 'error';
+    task.error = String(e?.message || e);
+    log('task error', task.id, task.error);
+  } finally {
+    task.finishedAt = nowIso();
+    task.durationMs = task.startedAt ? Date.now() - Date.parse(task.startedAt) : null;
+    saveTask(task);
+    log('task finish', task.id, task.status, task.durationMs + 'ms');
+  }
+}
+
+async function forwardRemote(task, remoteName, remoteAgent) {
+  const r = cfg.remotes?.[remoteName];
+  if (!r) throw new Error(`unknown remote "${remoteName}" (configured: ${Object.keys(cfg.remotes || {}).join(', ') || 'none'})`);
+  const headers = r.token ? { authorization: `Bearer ${r.token}` } : {};
+  const created = await jfetch(`${r.url.replace(/\/+$/, '')}/send`, {
+    method: 'POST',
+    headers,
+    timeoutMs: 30000,
+    body: {
+      agent: remoteAgent,
+      from: task.from || undefined,
+      message: task.message,
+      session: task.session || undefined,
+      cwd: task.cwd || undefined,
+      model: task.model || undefined,
+      timeoutMs: task.timeoutMs,
+    },
+  });
+  const rid = created?.taskId;
+  if (!rid) throw new Error('remote returned no taskId');
+  task.remoteTaskId = rid;
+  saveTask(task);
+  const deadline = Date.now() + (task.timeoutMs || DEFAULT_TIMEOUT) + 60000;
+  for (;;) {
+    await sleep(1500);
+    const rt = await jfetch(`${r.url.replace(/\/+$/, '')}/tasks/${encodeURIComponent(rid)}`, {
+      headers,
+      timeoutMs: 20000,
+    });
+    if (rt.status === 'done') {
+      task.result = rt.result;
+      if (rt.result?.sessionId) task.session = rt.result.sessionId;
+      task.status = 'done';
+      return;
+    }
+    if (rt.status === 'error' || rt.status === 'cancelled') {
+      throw new Error(`remote task ${rt.status}: ${rt.error || ''}`);
+    }
+    if (Date.now() > deadline) throw new Error('remote task polling timed out');
+  }
+}
+
+async function probeRemote(name, r) {
+  try {
+    const started = Date.now();
+    const h = await jfetch(`${r.url.replace(/\/+$/, '')}/health`, {
+      headers: r.token ? { authorization: `Bearer ${r.token}` } : {},
+      timeoutMs: 3000,
+    });
+    return { id: name, url: r.url, online: true, machine: h.machine, rttMs: Date.now() - started, agents: h.agents || null };
+  } catch (e) {
+    return { id: name, url: r.url, online: false, error: String(e?.message || e) };
+  }
+}
+
+// ---------------------------------------------------------------- server
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const p = url.pathname;
+  try {
+    if (p === '/health') {
+      return sendJson(res, 200, {
+        ok: true,
+        machine: MACHINE,
+        version: VERSION,
+        uptimeSec: Math.floor((Date.now() - START_AT) / 1000),
+        agents: Object.keys(cfg.agents || {}),
+        remotes: Object.keys(cfg.remotes || {}),
+      });
+    }
+
+    // ---- 看板（浏览器直接打开；?token= 鉴权） ----
+    if (p === '/dashboard' && req.method === 'GET') {
+      if (!webAuthorized(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        const html = fs.readFileSync(DASHBOARD_FILE, 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': Buffer.byteLength(html),
+          'cache-control': 'no-store',
+        });
+        return res.end(html);
+      } catch (e) {
+        return sendJson(res, 500, { error: 'dashboard.html 读取失败: ' + e.message });
+      }
+    }
+
+    if (p === '/dashboard/data' && req.method === 'GET') {
+      if (!webAuthorized(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
+      const limit = Math.min(Number(url.searchParams.get('limit') || 200) || 200, 1000);
+      return sendJson(res, 200, {
+        machine: MACHINE,
+        generatedAt: nowIso(),
+        tasks: readAllTasks(limit).map(publicTask),
+      });
+    }
+
+    if (!authorized(req)) return sendJson(res, 401, { error: 'unauthorized' });
+
+    if (p === '/agents' && req.method === 'GET') {
+      const local = Object.entries(cfg.agents || {}).map(([id, a]) => ({
+        id,
+        type: a.type,
+        cwd: a.cwd || null,
+        model: a.model || null,
+      }));
+      const remotes = await Promise.all(
+        Object.entries(cfg.remotes || {}).map(([n, r]) => probeRemote(n, r)),
+      );
+      return sendJson(res, 200, { machine: MACHINE, agents: local, remotes });
+    }
+
+    const sessMatch = p.match(/^\/agents\/([^/]+)\/sessions$/);
+    if (sessMatch && req.method === 'GET') {
+      const id = decodeURIComponent(sessMatch[1]);
+      const a = cfg.agents?.[id];
+      if (!a) return sendJson(res, 404, { error: `unknown agent "${id}"` });
+      const limit = Number(url.searchParams.get('limit') || 20);
+      if (a.type === 'opencode') {
+        return sendJson(res, 200, { agent: id, supported: true, sessions: await opencodeSessions(a, limit) });
+      }
+      return sendJson(res, 200, { agent: id, supported: false, sessions: [], note: `session listing not implemented for ${a.type}` });
+    }
+
+    if (p === '/send' && req.method === 'POST') {
+      const body = await readBody(req);
+      const agent = String(body.agent || '').trim();
+      const message = String(body.message || '').trim();
+      if (!agent) return sendJson(res, 400, { error: 'agent is required' });
+      if (!message) return sendJson(res, 400, { error: 'message is required' });
+      const { remote, agent: localAgent } = splitAgentId(agent);
+      if (!remote && !cfg.agents?.[localAgent]) {
+        return sendJson(res, 404, { error: `unknown agent "${agent}"`, known: Object.keys(cfg.agents || {}) });
+      }
+      if (remote && !cfg.remotes?.[remote]) {
+        return sendJson(res, 404, { error: `unknown remote "${remote}"`, known: Object.keys(cfg.remotes || {}) });
+      }
+      const task = {
+        id: newTaskId(),
+        agent,
+        from: body.from ? String(body.from) : null,
+        message,
+        session: body.session ? String(body.session) : null,
+        waitTurn: typeof body.waitTurn === 'boolean' ? body.waitTurn : null,
+        cwd: body.cwd ? String(body.cwd) : null,
+        model: body.model || null,
+        timeoutMs: Number(body.timeoutMs || DEFAULT_TIMEOUT),
+        status: 'queued',
+        createdAt: nowIso(),
+      };
+      tasks.set(task.id, task);
+      saveTask(task);
+      dispatchTask(task);
+      return sendJson(res, 202, { taskId: task.id, agent, status: 'queued' });
+    }
+
+    if (p === '/tasks' && req.method === 'GET') {
+      const limit = Math.min(Number(url.searchParams.get('limit') || 20), 200);
+      const agent = url.searchParams.get('agent');
+      let list = [...tasks.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      if (agent) list = list.filter((t) => t.agent === agent);
+      return sendJson(res, 200, { tasks: list.slice(0, limit).map(publicTask) });
+    }
+
+    const taskMatch = p.match(/^\/tasks\/([^/]+)$/);
+    if (taskMatch && req.method === 'GET') {
+      const id = decodeURIComponent(taskMatch[1]);
+      const t = tasks.get(id);
+      if (!t) {
+        const f = path.join(TASKS_DIR, id + '.json');
+        if (fs.existsSync(f)) {
+          const disk = JSON.parse(fs.readFileSync(f, 'utf8'));
+          return sendJson(res, 200, publicTask(disk));
+        }
+        return sendJson(res, 404, { error: 'task not found' });
+      }
+      return sendJson(res, 200, publicTask(t));
+    }
+
+    return sendJson(res, 404, { error: 'not found' });
+  } catch (e) {
+    log('request error', req.method, p, e.message);
+    return sendJson(res, 500, { error: String(e?.message || e) });
+  }
+});
+
+loadRecentTasks();
+server.listen(PORT, HOST, () => {
+  log(`agent-mesh ${VERSION} on ${HOST}:${PORT} machine=${MACHINE} token=${TOKEN ? 'set' : 'loopback-only'}`);
+  log('agents:', Object.keys(cfg.agents || {}).join(', ') || '(none)');
+  log('remotes:', Object.keys(cfg.remotes || {}).join(', ') || '(none)');
+});

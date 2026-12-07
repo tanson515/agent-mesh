@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>agent-mesh · 跨 agent 任务看板</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #161e29;
+    --line: #22303f;
+    --text: #e6edf3;
+    --muted: #8b9bb0;
+    --accent: #4db8ff;
+    --ok: #35d07f;
+    --warn: #f5b942;
+    --err: #ff5d6c;
+    --run: #7aa2ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  header {
+    position: sticky; top: 0; z-index: 10;
+    padding: 14px 20px 10px;
+    background: linear-gradient(180deg, #0b0f14 70%, rgba(11,15,20,.86));
+    border-bottom: 1px solid var(--line);
+    backdrop-filter: blur(8px);
+  }
+  .top { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  .machine { color: var(--muted); font-size: 12px; }
+  .dot { color: var(--ok); }
+  .stats { display: flex; gap: 10px; margin: 10px 0 0; flex-wrap: wrap; }
+  .chip {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px;
+    padding: 3px 11px; font-size: 12px; color: var(--muted);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .chip.run b { color: var(--run); }
+  .chip.ok b { color: var(--ok); }
+  .chip.err b { color: var(--err); }
+  .controls { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+  input[type="search"], select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 9px; font: inherit; outline: none;
+  }
+  input[type="search"] { min-width: 260px; flex: 1 1 260px; }
+  input[type="search"]:focus, select:focus { border-color: var(--accent); }
+  .spacer { flex: 1 1 auto; }
+  label.auto { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  .updated { color: var(--muted); font-size: 12px; }
+  main { padding: 14px 20px 60px; }
+  table { width: 100%; border-collapse: collapse; }
+  thead th {
+    text-align: left; font-size: 11px; font-weight: 600; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .6px;
+    padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  tbody tr { border-bottom: 1px solid #1a2431; cursor: pointer; }
+  tbody tr:hover { background: #141c26; }
+  tbody td { padding: 8px 10px; vertical-align: top; }
+  .time { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .flow { white-space: nowrap; }
+  .flow .from { color: var(--muted); }
+  .flow .arrow { color: #46617c; padding: 0 4px; }
+  .flow .to { color: var(--accent); font-weight: 600; }
+  .status { white-space: nowrap; font-weight: 600; font-size: 12px; }
+  .status.done { color: var(--ok); }
+  .status.running { color: var(--run); }
+  .status.queued { color: var(--warn); }
+  .status.error { color: var(--err); }
+  .msg { color: #cfe0f0; max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .res { color: var(--muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dur { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); text-align: center; padding: 60px 0; }
+  .detail {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 92vw);
+    background: var(--panel-2); border-left: 1px solid var(--line);
+    box-shadow: -18px 0 40px rgba(0,0,0,.45);
+    transform: translateX(102%); transition: transform .18s ease;
+    display: flex; flex-direction: column; z-index: 20;
+  }
+  .detail.open { transform: none; }
+  .detail header { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
+  .detail h2 { font-size: 14px; margin: 0; flex: 1; }
+  .detail .body { padding: 4px 16px 20px; overflow: auto; }
+  .kv { display: grid; grid-template-columns: 92px 1fr; gap: 4px 10px; margin: 8px 0 16px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; word-break: break-all; }
+  .block { margin-bottom: 14px; }
+  .block h3 { font-size: 12px; color: var(--muted); font-weight: 600; margin: 0 0 6px; display: flex; gap: 8px; align-items: center; }
+  .block pre {
+    margin: 0; padding: 10px 12px; background: #0e141b; border: 1px solid var(--line);
+    border-radius: 8px; white-space: pre-wrap; word-break: break-word;
+    font: 12px/1.5 "Cascadia Mono", Consolas, monospace; max-height: 42vh; overflow: auto;
+  }
+  .btn {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 5px 10px; font: inherit; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.ghost { border-color: transparent; color: var(--muted); }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.35); opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 15; }
+  .backdrop.open { opacity: 1; pointer-events: auto; }
+  .err-text { color: var(--err); }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #1c2634; border: 1px solid var(--line); color: var(--text); padding: 7px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <h1>agent-mesh · 跨 agent 任务看板</h1>
+    <span class="machine"><span class="dot">●</span> <span id="machine">–</span></span>
+    <span class="spacer"></span>
+    <span class="updated" id="updated">–</span>
+  </div>
+  <div class="stats">
+    <span class="chip">全部 <b id="s-all">0</b></span>
+    <span class="chip run">运行中 <b id="s-running">0</b></span>
+    <span class="chip ok">成功 <b id="s-done">0</b></span>
+    <span class="chip err">失败 <b id="s-error">0</b></span>
+  </div>
+  <div class="controls">
+    <input type="search" id="q" placeholder="搜索指令 / 结果 / agent / session id…" />
+    <select id="agent"><option value="">全部 agent</option></select>
+    <select id="status">
+      <option value="">全部状态</option>
+      <option value="running">运行中</option>
+      <option value="done">成功</option>
+      <option value="error">失败</option>
+    </select>
+    <label class="auto"><input type="checkbox" id="auto" checked /> 自动刷新</label>
+    <button class="btn" id="refresh">刷新</button>
+  </div>
+</header>
+
+<main>
+  <table>
+    <thead>
+      <tr>
+        <th>时间</th><th>流向</th><th>状态</th><th>耗时</th><th>指令</th><th>结果</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="empty" id="empty" hidden>暂无任务记录</div>
+</main>
+
+<div class="backdrop" id="backdrop"></div>
+<aside class="detail" id="detail">
+  <header>
+    <h2 id="d-title">任务详情</h2>
+    <span class="pill" id="d-status">–</span>
+    <button class="btn ghost" id="d-close">关闭 ✕</button>
+  </header>
+  <div class="body">
+    <dl class="kv" id="d-kv"></dl>
+    <div class="block">
+      <h3>指令 <button class="btn ghost" data-copy="msg">复制</button></h3>
+      <pre id="d-msg"></pre>
+    </div>
+    <div class="block">
+      <h3>结果 <button class="btn ghost" data-copy="res">复制</button></h3>
+      <pre id="d-res"></pre>
+    </div>
+    <div class="block" id="d-err-block" hidden>
+      <h3>错误</h3>
+      <pre class="err-text" id="d-err"></pre>
+    </div>
+    <div class="block" id="d-meta-block" hidden>
+      <h3>元信息</h3>
+      <pre id="d-meta"></pre>
+    </div>
+  </div>
+</aside>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const state = { tasks: [], agent: '', status: '', q: '', selected: null, timer: null };
+
+  const $ = (id) => document.getElementById(id);
+  const fmtTime = (iso) => {
+    if (!iso) return '–';
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    const p = (n) => String(n).padStart(2, '0');
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  };
+  const fmtDur = (ms) => {
+    if (ms == null) return '–';
+    if (ms < 1000) return ms + 'ms';
+    if (ms < 60000) return (ms / 1000).toFixed(1) + 's';
+    return Math.floor(ms / 60000) + 'm' + String(Math.round((ms % 60000) / 1000)).padStart(2, '0') + 's';
+  };
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const toast = (t) => {
+    const el = $('toast');
+    el.textContent = t; el.classList.add('show');
+    setTimeout(() => el.classList.remove('show'), 1400);
+  };
+
+  function statusInfo(s) {
+    if (s === 'done') return { cls: 'done', label: '成功' };
+    if (s === 'running') return { cls: 'running', label: '运行中' };
+    if (s === 'queued') return { cls: 'queued', label: '排队' };
+    if (s === 'error' || s === 'cancelled') return { cls: 'error', label: s === 'error' ? '失败' : '取消' };
+    return { cls: '', label: s || '–' };
+  }
+
+  function resultText(t) {
+    const r = t.result;
+    if (!r) return '';
+    if (typeof r === 'string') return r;
+    return r.text || r.message || JSON.stringify(r);
+  }
+
+  function renderStats(tasks) {
+    const count = (f) => tasks.filter(f).length;
+    $('s-all').textContent = tasks.length;
+    $('s-running').textContent = count((t) => t.status === 'running' || t.status === 'queued');
+    $('s-done').textContent = count((t) => t.status === 'done');
+    $('s-error').textContent = count((t) => t.status === 'error' || t.status === 'cancelled');
+  }
+
+  function renderAgents(tasks) {
+    const sel = $('agent');
+    const current = sel.value;
+    const names = [...new Set(tasks.map((t) => t.agent))].sort();
+    sel.innerHTML = '<option value="">全部 agent</option>' +
+      names.map((n) => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
+    if (names.includes(current)) sel.value = current;
+  }
+
+  function filtered() {
+    const q = state.q.trim().toLowerCase();
+    return state.tasks.filter((t) => {
+      if (state.agent && t.agent !== state.agent) return false;
+      if (state.status && t.status !== state.status) return false;
+      if (!q) return true;
+      const hay = [t.agent, t.from, t.message, resultText(t), t.session, t.error]
+        .filter(Boolean).join('\n').toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function render() {
+    const rows = filtered();
+    renderStats(state.tasks);
+    $('empty').hidden = rows.length > 0;
+    const html = rows.map((t, i) => {
+      const st = statusInfo(t.status);
+      const msg = (t.message || '').replace(/\s+/g, ' ').trim();
+      const res = resultText(t).replace(/\s+/g, ' ').trim();
+      return '<tr data-idx="' + i + '">' +
+        '<td class="time">' + esc(fmtTime(t.createdAt)) + '</td>' +
+        '<td class="flow"><span class="from">' + esc(t.from || '—') + '</span>' +
+          '<span class="arrow">→</span><span class="to">' + esc(t.agent) + '</span></td>' +
+        '<td class="status ' + st.cls + '">' + st.label + '</td>' +
+        '<td class="dur">' + esc(fmtDur(t.durationMs)) + '</td>' +
+        '<td class="msg" title="' + esc(msg) + '">' + esc(msg) + '</td>' +
+        '<td class="res" title="' + esc(res) + '">' + esc(res) + '</td>' +
+      '</tr>';
+    }).join('');
+    $('rows').innerHTML = html;
+    // rebind with the filtered array
+    state.view = rows;
+  }
+
+  function openDetail(t) {
+    state.selected = t;
+    const st = statusInfo(t.status);
+    $('d-title').textContent = (t.from ? t.from + ' → ' : '') + t.agent;
+    $('d-status').textContent = st.label;
+    $('d-status').className = 'pill';
+    $('d-kv').innerHTML = [
+      ['任务 ID', t.id],
+      ['状态', st.label],
+      ['调用方', t.from || '—'],
+      ['目标', t.agent],
+      ['创建', fmtTime(t.createdAt)],
+      ['结束', fmtTime(t.finishedAt)],
+      ['耗时', fmtDur(t.durationMs)],
+      ['Session', t.session || '—'],
+      ['cwd', t.cwd || '—'],
+    ].map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('');
+    $('d-msg').textContent = t.message || '';
+    $('d-res').textContent = resultText(t) || '(无)';
+    $('d-err').textContent = t.error || '';
+    $('d-err-block').hidden = !t.error;
+    const meta = t.result && typeof t.result === 'object' ? t.result.meta : null;
+    $('d-meta').textContent = meta ? JSON.stringify(meta, null, 2) : '';
+    $('d-meta-block').hidden = !meta;
+    $('detail').classList.add('open');
+    $('backdrop').classList.add('open');
+  }
+  function closeDetail() {
+    state.selected = null;
+    $('detail').classList.remove('open');
+    $('backdrop').classList.remove('open');
+  }
+
+  async function load() {
+    const qs = new URLSearchParams({ limit: '500' });
+    if (TOKEN) qs.set('token', TOKEN);
+    try {
+      const r = await fetch('/dashboard/data?' + qs.toString(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      state.tasks = data.tasks || [];
+      $('machine').textContent = data.machine || '–';
+      $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString();
+      renderAgents(state.tasks);
+      render();
+      if (state.selected) {
+        const fresh = state.tasks.find((t) => t.id === state.selected.id);
+        if (fresh) openDetail(fresh);
+      }
+    } catch (e) {
+      $('updated').textContent = '加载失败：' + e.message;
+    }
+  }
+
+  $('rows').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-idx]');
+    if (!tr) return;
+    const t = state.view[Number(tr.dataset.idx)];
+    if (t) openDetail(t);
+  });
+  $('d-close').addEventListener('click', closeDetail);
+  $('backdrop').addEventListener('click', closeDetail);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetail(); });
+
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.selected) return;
+      const which = btn.dataset.copy;
+      const text = which === 'msg' ? state.selected.message : resultText(state.selected);
+      try { await navigator.clipboard.writeText(text || ''); toast('已复制'); }
+      catch { toast('复制失败'); }
+    });
+  });
+
+  $('q').addEventListener('input', (e) => { state.q = e.target.value; render(); });
+  $('agent').addEventListener('change', (e) => { state.agent = e.target.value; render(); });
+  $('status').addEventListener('change', (e) => { state.status = e.target.value; render(); });
+  $('refresh').addEventListener('click', load);
+  $('auto').addEventListener('change', (e) => {
+    if (e.target.checked) start(); else stop();
+  });
+  function start() {
+    stop();
+    state.timer = setInterval(load, 4000);
+  }
+  function stop() {
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  }
+
+  load();
+  start();
+})();
+</script>
+</body>
+</html>

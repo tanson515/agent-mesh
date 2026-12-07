@@ -1,0 +1,11 @@
+# local configuration (copy agents.example.json)
+agents.json
+
+# task records and logs
+data/
+*.log
+
+# editor / OS noise
+node_modules/
+.DS_Store
+Thumbs.db
