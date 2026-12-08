@@ -21,6 +21,14 @@ DSH / opencode / Hermes / Codex 干活并取回结果。
    DSH / opencode / Hermes / Codex
 ```
 
+## 安装
+
+```bash
+npm i -g @tanson515/agent-mesh   # 提供 agent-mesh / agent-mesh-gateway 两个命令
+```
+
+也可以直接克隆运行，不需要 npm。
+
 ## 快速开始
 
 ```bash

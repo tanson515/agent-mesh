@@ -1,0 +1,44 @@
+{
+  "name": "@tanson515/agent-mesh",
+  "version": "0.1.0",
+  "description": "Cross-agent task bus: dispatch work to local or remote DSH / opencode / Hermes / Codex over one HTTP API, with a live dashboard.",
+  "type": "module",
+  "bin": {
+    "agent-mesh": "./mesh.mjs",
+    "agent-mesh-gateway": "./gateway.mjs"
+  },
+  "files": [
+    "gateway.mjs",
+    "mesh.mjs",
+    "mesh-mcp.mjs",
+    "dashboard.html",
+    "agents.example.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node gateway.mjs",
+    "check": "node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-orchestration",
+    "mcp",
+    "opencode",
+    "hermes",
+    "codex",
+    "task-queue"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tanson515/agent-mesh.git"
+  },
+  "homepage": "https://github.com/tanson515/agent-mesh#readme",
+  "bugs": {
+    "url": "https://github.com/tanson515/agent-mesh/issues"
+  },
+  "license": "MIT"
+}
