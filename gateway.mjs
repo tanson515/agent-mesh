@@ -286,6 +286,48 @@ function opencodeBase(a) {
   return `http://${a.host || '127.0.0.1'}:${a.port || OPENCODE_DEFAULT_PORT}`;
 }
 
+async function opencodeMessages(base, sessionId) {
+  const res = await jfetch(`${base}/session/${sessionId}/message`, { timeoutMs: 20000 });
+  return Array.isArray(res) ? res : [];
+}
+
+function opencodeAssistantText(message) {
+  return (message?.parts || [])
+    .filter((p) => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+    .trim();
+}
+
+function opencodeHasRunningTool(message) {
+  return (message?.parts || []).some((p) => p.type === 'tool' && p.state?.status === 'running');
+}
+
+// opencode 的阻塞式 /message 在服务端有约 5 分钟上限（实测两次都在 304s 断开），
+// 长任务必须用 prompt_async 投递（204 立即返回），再轮询会话消息取结果。
+async function opencodePollReply(base, sessionId, baselineAssistants, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastText = '';
+  while (Date.now() < deadline) {
+    let messages = [];
+    try {
+      messages = await opencodeMessages(base, sessionId);
+    } catch {
+      await sleep(2000);
+      continue;
+    }
+    const assistants = messages.filter((m) => m?.info?.role === 'assistant');
+    if (assistants.length > baselineAssistants) {
+      const latest = assistants[assistants.length - 1];
+      const text = opencodeAssistantText(latest);
+      if (text) lastText = text;
+      if (text && !opencodeHasRunningTool(latest)) return text;
+    }
+    await sleep(2000);
+  }
+  return lastText;
+}
+
 async function opencodeSend(a, task) {
   const base = opencodeBase(a);
   let sessionId = task.session || null;
@@ -305,6 +347,37 @@ async function opencodeSend(a, task) {
   if (task.model) body.model = task.model;
   else if (a.model) body.model = a.model;
   if (a.agent) body.agent = a.agent;
+
+  let baseline = 0;
+  try {
+    baseline = (await opencodeMessages(base, sessionId)).filter((m) => m?.info?.role === 'assistant')
+      .length;
+  } catch {
+    /* 新会话没有历史，忽略 */
+  }
+
+  let asyncAccepted = false;
+  try {
+    await jfetch(`${base}/session/${sessionId}/prompt_async`, {
+      method: 'POST',
+      body,
+      timeoutMs: 20000,
+    });
+    asyncAccepted = true;
+  } catch (e) {
+    log('opencode prompt_async unavailable, using blocking message:', String(e?.message || e));
+  }
+
+  if (asyncAccepted) {
+    const text = await opencodePollReply(
+      base,
+      sessionId,
+      baseline,
+      Number(task.timeoutMs) || 30 * 60 * 1000,
+    );
+    return { sessionId, text, meta: { mode: 'async-poll', baselineAssistants: baseline } };
+  }
+
   const res = await jfetch(`${base}/session/${sessionId}/message`, {
     method: 'POST',
     body,
@@ -319,6 +392,7 @@ async function opencodeSend(a, task) {
     sessionId,
     text,
     meta: {
+      mode: 'blocking',
       model: res?.info?.modelID,
       provider: res?.info?.providerID,
       cost: res?.info?.cost,

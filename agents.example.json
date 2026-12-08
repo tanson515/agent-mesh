@@ -30,10 +30,5 @@
       "injectUrl": "http://127.0.0.1:3560/dsh-mesh/inject"
     }
   },
-  "remotes": {
-    "another-machine": {
-      "url": "http://192.168.1.20:4317",
-      "token": "shared-secret"
-    }
-  }
+  "remotes": {}
 }

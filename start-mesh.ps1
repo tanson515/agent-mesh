@@ -9,6 +9,16 @@ New-Item -ItemType Directory -Force -Path $data | Out-Null
 
 $ocPort = 4096
 $gwPort = 4317
+$agentsCfg = Join-Path $root 'agents.json'
+if (Test-Path $agentsCfg) {
+  try {
+    $cfg = Get-Content $agentsCfg -Raw | ConvertFrom-Json
+    if ($cfg.port) { $gwPort = [int]$cfg.port }
+    if ($cfg.agents.opencode.port) { $ocPort = [int]$cfg.agents.opencode.port }
+  } catch {
+    Write-Host "warning: cannot parse agents.json, using defaults :$gwPort"
+  }
+}
 
 $ocListen = Get-NetTCPConnection -LocalPort $ocPort -State Listen -ErrorAction SilentlyContinue
 if (-not $ocListen) {

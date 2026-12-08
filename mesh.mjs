@@ -23,6 +23,9 @@ function flag(name, fallback) {
   const i = rest.indexOf(name);
   return i >= 0 && rest[i + 1] ? rest[i + 1] : fallback;
 }
+function hasFlag(name) {
+  return rest.includes(name);
+}
 function positional() {
   const out = [];
   for (let i = 0; i < rest.length; i++) {
@@ -118,7 +121,7 @@ try {
       };
       const d = await api('/send', { method: 'POST', body });
       console.log(d.taskId);
-      if (flag('--json', null) !== null) process.exit(0);
+      if (hasFlag('--json')) process.exit(0);
       await waitTask(d.taskId);
       break;
     }
