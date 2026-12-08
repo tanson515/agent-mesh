@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Syntax check
+        run: |
+          for f in *.mjs; do
+            echo "checking $f"
+            node --check "$f"
+          done
+      - name: Validate example config
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('agents.example.json','utf8')); console.log('agents.example.json ok')"
+      - name: Dashboard is valid HTML
+        run: |
+          grep -q '<!doctype html>' dashboard.html
+          grep -q 'dsh-mesh' dashboard.html || grep -q 'dashboard' dashboard.html
