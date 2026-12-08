@@ -1,7 +1,7 @@
 {
   "name": "@tanson515/agent-mesh",
   "version": "0.1.0",
-  "description": "Cross-agent task bus: dispatch work to local or remote DSH / opencode / Hermes / Codex over one HTTP API, with a live dashboard.",
+  "description": "Any agent, any machine: dispatch tasks to DSH, opencode, Hermes or Codex - local or across machines - over one HTTP API.",
   "type": "module",
   "bin": {
     "agent-mesh": "./mesh.mjs",
