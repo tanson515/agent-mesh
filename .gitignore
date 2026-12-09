@@ -9,3 +9,8 @@ data/
 node_modules/
 .DS_Store
 Thumbs.db
+
+# local-only files (contain real tokens / machine-specific values)
+PROMPT-mesh-onboard.md
+*.bak
+*.bak-*

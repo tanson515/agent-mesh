@@ -117,3 +117,15 @@ node mesh.mjs tasks --limit 10
 ## License
 
 MIT
+
+## Windows 本地部署与运维
+
+本仓库包含本机（Windows）常驻运行用的运维脚本：
+
+- `start-gateway.vbs` + `run-gateway.cmd`：以窗口样式 0 隐藏启动 gateway，输出写入 `data/out.log`（不弹窗、不挂前台）
+- `sync-inject-url.ps1`：DSH 桌面版每次重启 Web 端口随机变化，本脚本把新端口同步到 `agents.json` 的 `agents.dsh.injectUrl`；gateway 每次投递前会重读该文件，因此**不需要重启 gateway**
+- `check-sync-inject.vbs` / `start-sync-inject.vbs`：Windows 计划任务入口（登录时 / 每 5 分钟检查一次）
+- `PROMPT-mesh-onboard.template.md`：给新机器 / 新 agent 的接入提示词模板，复制后填入自己的 token 与地址
+
+> 敏感文件（`agents.json`、`PROMPT-mesh-onboard.md` 等含真实 token / 机器地址的文件）已在 `.gitignore` 中，不会入库。
+
