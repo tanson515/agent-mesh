@@ -30,12 +30,27 @@ if (-not $ocListen) {
   Write-Host "already running: opencode serve :$ocPort"
 }
 
+# node 未必在 PATH 里（本机是 DSH 桌面版，运行时自带的 node 在安装目录下）。
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $nodeExe) {
+  $nodeExe = @(
+    (Join-Path $env:DSH_INSTALL_DIR '..\..\..\runtime\primary-runtime\dependencies\node\bin\node.exe'),
+    'D:\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe',
+    (Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe')
+  ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+}
+if (-not $nodeExe) {
+  Write-Host 'error: node not found in PATH nor in the DSH runtime'
+  exit 1
+}
+
 $gwListen = Get-NetTCPConnection -LocalPort $gwPort -State Listen -ErrorAction SilentlyContinue
 if (-not $gwListen) {
-  Start-Process -FilePath 'cmd.exe' `
-    -ArgumentList '/c', "node gateway.mjs >> `"$data\gateway.log`" 2>&1" `
-    -WorkingDirectory $root -WindowStyle Hidden
-  Write-Host "started: agent-mesh gateway :$gwPort"
+  Start-Process -FilePath $nodeExe -ArgumentList 'gateway.mjs' `
+    -WorkingDirectory $root -WindowStyle Hidden `
+    -RedirectStandardOutput (Join-Path $data 'gateway.log') `
+    -RedirectStandardError (Join-Path $data 'gateway.err.log')
+  Write-Host "started: agent-mesh gateway :$gwPort (node $nodeExe)"
 } else {
   Write-Host "already running: agent-mesh gateway :$gwPort"
 }
