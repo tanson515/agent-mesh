@@ -22,12 +22,19 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.AGENT_MESH_CONFIG || path.join(ROOT, 'agents.json');
-const DATA_DIR = path.join(ROOT, 'data');
+const DATA_DIR = process.env.AGENT_MESH_DATA_DIR
+  ? path.resolve(process.env.AGENT_MESH_DATA_DIR)
+  : path.join(ROOT, 'data');
 const TASKS_DIR = path.join(DATA_DIR, 'tasks');
 const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
 fs.mkdirSync(TASKS_DIR, { recursive: true });
 
-const VERSION = '0.1.0';
+let VERSION = '0.2.0';
+try {
+  VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || VERSION;
+} catch {
+  /* keep fallback */
+}
 const START_AT = Date.now();
 const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 
@@ -66,6 +73,61 @@ const tasks = new Map();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowIso = () => new Date().toISOString();
 const log = (...args) => console.log(nowIso(), '[gateway]', ...args);
+
+// When launched by the DSH plugin, session injection goes back over the Node IPC
+// channel instead of an unauthenticated HTTP round trip. The plugin owns the
+// host sessionController and performs the injection on our behalf.
+const IPC_DSH = typeof process.send === 'function' && process.env.AGENT_MESH_DSH_IPC === '1';
+const ipcPending = new Map();
+let ipcSeq = 0;
+if (typeof process.send === 'function') {
+  process.on('message', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'agent-mesh:shutdown') {
+      try {
+        process.exit(0);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (msg.type !== 'agent-mesh:ipc-result') return;
+    const pending = ipcPending.get(msg.id);
+    if (!pending) return;
+    ipcPending.delete(msg.id);
+    clearTimeout(pending.timer);
+    if (msg.ok) pending.resolve(msg.result);
+    else pending.reject(new Error(msg.error || 'dsh plugin IPC call failed'));
+  });
+  if (IPC_DSH) {
+    process.on('disconnect', () => {
+      log('parent IPC channel closed, exiting');
+      process.exit(0);
+    });
+  }
+}
+
+function ipcInject(payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    if (!IPC_DSH) {
+      reject(new Error('DSH plugin IPC channel is not available'));
+      return;
+    }
+    const id = ++ipcSeq;
+    const timer = setTimeout(() => {
+      ipcPending.delete(id);
+      reject(new Error('DSH plugin IPC call timed out'));
+    }, Math.min(Math.max(Number(timeoutMs) || 30000, 1000), 3_900_000));
+    ipcPending.set(id, { resolve, reject, timer });
+    try {
+      process.send({ type: 'agent-mesh:inject', id, payload });
+    } catch (e) {
+      clearTimeout(timer);
+      ipcPending.delete(id);
+      reject(e);
+    }
+  });
+}
 
 // ---------------------------------------------------------------- utilities
 
@@ -170,9 +232,10 @@ function readAllTasks(limit = 500) {
 }
 
 function authorized(req) {
-  if (!TOKEN) return isLoopback(req);
-  const h = req.headers.authorization || '';
-  return h === `Bearer ${TOKEN}`;
+  // 本机回环永远放行（本机工具/MCP 不需要带 token）；跨机必须带 token。
+  if (isLoopback(req)) return true;
+  if (!TOKEN) return false;
+  return (req.headers.authorization || '') === `Bearer ${TOKEN}`;
 }
 
 function sendJson(res, code, obj) {
@@ -286,80 +349,41 @@ function opencodeBase(a) {
   return `http://${a.host || '127.0.0.1'}:${a.port || OPENCODE_DEFAULT_PORT}`;
 }
 
-// opencode v2（桌面版 2.4.x 自带的后台服务）要求 Basic 认证：用户名固定 opencode，
-// 密码在 ~/.config/opencode/service.json 的 password 字段（桌面版启动时生成并持有）。
-function opencodeAuthHeader(a) {
-  let pw = a.password || '';
-  if (!pw && a.passwordFile) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(a.passwordFile, 'utf8'));
-      pw = parsed.password || '';
-    } catch (e) {
-      log('opencode passwordFile unreadable:', String(e?.message || e));
-    }
-  }
-  return pw ? 'Basic ' + Buffer.from('opencode:' + pw).toString('base64') : null;
-}
-
-function opencodeHeaders(a) {
-  const auth = opencodeAuthHeader(a);
-  return auth ? { authorization: auth } : {};
-}
-
-// opencode v2: GET /api/session/{id}/message -> { data: [...] }；v1: GET /session/{id}/message。
-async function opencodeMessages(a, base, sessionId) {
-  const v2 = await jfetch(`${base}/api/session/${sessionId}/message`, {
-    headers: opencodeHeaders(a),
-    timeoutMs: 20000,
-  }).catch(() => null);
-  if (v2 && Array.isArray(v2.data)) return v2.data;
-  const v1 = await jfetch(`${base}/session/${sessionId}/message`, {
-    headers: opencodeHeaders(a),
-    timeoutMs: 20000,
-  }).catch(() => null);
-  return Array.isArray(v1) ? v1 : [];
+async function opencodeMessages(base, sessionId) {
+  const res = await jfetch(`${base}/session/${sessionId}/message`, { timeoutMs: 20000 });
+  return Array.isArray(res) ? res : [];
 }
 
 function opencodeAssistantText(message) {
-  const parts = Array.isArray(message?.content) ? message.content : message?.parts || [];
-  return parts
+  return (message?.parts || [])
     .filter((p) => p.type === 'text')
-    .map((p) => p.text || '')
+    .map((p) => p.text)
     .join('\n')
     .trim();
 }
 
-function opencodeIsAssistant(message) {
-  return message?.type === 'assistant' || message?.info?.role === 'assistant';
-}
-
 function opencodeHasRunningTool(message) {
-  const parts = Array.isArray(message?.content) ? message.content : message?.parts || [];
-  return parts.some((p) => p.type === 'tool' && p.state?.status === 'running');
+  return (message?.parts || []).some((p) => p.type === 'tool' && p.state?.status === 'running');
 }
 
 // opencode 的阻塞式 /message 在服务端有约 5 分钟上限（实测两次都在 304s 断开），
 // 长任务必须用 prompt_async 投递（204 立即返回），再轮询会话消息取结果。
-async function opencodePollReply(a, base, sessionId, baselineAssistants, timeoutMs) {
+async function opencodePollReply(base, sessionId, baselineAssistants, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let lastText = '';
   while (Date.now() < deadline) {
     let messages = [];
     try {
-      messages = await opencodeMessages(a, base, sessionId);
+      messages = await opencodeMessages(base, sessionId);
     } catch {
       await sleep(2000);
       continue;
     }
-    const assistants = messages.filter(opencodeIsAssistant);
+    const assistants = messages.filter((m) => m?.info?.role === 'assistant');
     if (assistants.length > baselineAssistants) {
       const latest = assistants[assistants.length - 1];
       const text = opencodeAssistantText(latest);
       if (text) lastText = text;
-      // v2：assistant 带 finish，且回合结束时服务端追加 type=idle 消息
-      const idle = messages.filter((m) => m?.type === 'idle').slice(-1)[0];
-      const finished = Boolean(latest?.finish) || Boolean(idle);
-      if (text && finished) return text;
       if (text && !opencodeHasRunningTool(latest)) return text;
     }
     await sleep(2000);
@@ -369,90 +393,82 @@ async function opencodePollReply(a, base, sessionId, baselineAssistants, timeout
 
 async function opencodeSend(a, task) {
   const base = opencodeBase(a);
-  const headers = opencodeHeaders(a);
   let sessionId = task.session || null;
-  let isV2 = false;
   if (!sessionId) {
-    try {
-      const created = await jfetch(`${base}/api/session`, {
-        method: 'POST',
-        headers,
-        timeoutMs: 30000,
-        body: {
-          title: 'mesh: ' + String(task.message).replace(/\s+/g, ' ').slice(0, 60),
-          ...(task.cwd ? { location: { directory: task.cwd } } : {}),
-        },
-      });
-      sessionId = created?.data?.id || created?.id;
-      isV2 = true;
-    } catch (e) {
-      if (!/HTTP 404/.test(String(e?.message || e))) throw e;
-      // opencode v1 兼容
-      const created = await jfetch(`${base}/session`, {
-        method: 'POST',
-        headers,
-        timeoutMs: 30000,
-        body: {},
-      });
-      sessionId = created?.id || created?.data?.id;
-    }
+    const created = await jfetch(`${base}/api/session`, {
+      method: 'POST',
+      timeoutMs: 30000,
+      body: {
+        title: 'mesh: ' + String(task.message).replace(/\s+/g, ' ').slice(0, 60),
+        ...(task.cwd ? { location: { directory: task.cwd } } : {}),
+      },
+    });
+    sessionId = created?.data?.id || created?.id;
     if (!sessionId) throw new Error('opencode: create session returned no id');
   }
+  const body = { parts: [{ type: 'text', text: String(task.message) }] };
+  if (task.model) body.model = task.model;
+  else if (a.model) body.model = a.model;
+  if (a.agent) body.agent = a.agent;
 
   let baseline = 0;
   try {
-    baseline = (await opencodeMessages(a, base, sessionId)).filter(opencodeIsAssistant).length;
+    baseline = (await opencodeMessages(base, sessionId)).filter((m) => m?.info?.role === 'assistant')
+      .length;
   } catch {
     /* 新会话没有历史，忽略 */
   }
 
-  if (isV2) {
-    // opencode v2：POST /api/session/{id}/prompt { text }，异步执行后轮询消息
-    await jfetch(`${base}/api/session/${sessionId}/prompt`, {
+  let asyncAccepted = false;
+  try {
+    await jfetch(`${base}/session/${sessionId}/prompt_async`, {
       method: 'POST',
-      headers,
-      timeoutMs: 30000,
-      body: { text: String(task.message) },
+      body,
+      timeoutMs: 20000,
     });
+    asyncAccepted = true;
+  } catch (e) {
+    log('opencode prompt_async unavailable, using blocking message:', String(e?.message || e));
+  }
+
+  if (asyncAccepted) {
     const text = await opencodePollReply(
-      a,
       base,
       sessionId,
       baseline,
       Number(task.timeoutMs) || 30 * 60 * 1000,
     );
-    return { sessionId, text, meta: { mode: 'v2-poll', baselineAssistants: baseline } };
+    return { sessionId, text, meta: { mode: 'async-poll', baselineAssistants: baseline } };
   }
 
-  // opencode v1：/session/{id}/prompt_async 投递后轮询
-  const body = { parts: [{ type: 'text', text: String(task.message) }] };
-  if (task.model) body.model = task.model;
-  else if (a.model) body.model = a.model;
-  if (a.agent) body.agent = a.agent;
-  await jfetch(`${base}/session/${sessionId}/prompt_async`, {
+  const res = await jfetch(`${base}/session/${sessionId}/message`, {
     method: 'POST',
-    headers,
     body,
-    timeoutMs: 20000,
+    timeoutMs: task.timeoutMs,
   });
-  const text = await opencodePollReply(
-    a,
-    base,
+  const text = (res?.parts || [])
+    .filter((p) => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+    .trim();
+  return {
     sessionId,
-    baseline,
-    Number(task.timeoutMs) || 30 * 60 * 1000,
-  );
-  return { sessionId, text, meta: { mode: 'v1-poll', baselineAssistants: baseline } };
+    text,
+    meta: {
+      mode: 'blocking',
+      model: res?.info?.modelID,
+      provider: res?.info?.providerID,
+      cost: res?.info?.cost,
+      tokens: res?.info?.tokens,
+      finish: res?.info?.finish,
+    },
+  };
 }
 
 async function opencodeSessions(a, limit = 20) {
   const base = opencodeBase(a);
-  const res = await jfetch(`${base}/api/session?limit=${limit}&order=desc`, {
-    headers: opencodeHeaders(a),
-    timeoutMs: 15000,
-  });
-  const rows = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
-  return rows.map((s) => ({
+  const res = await jfetch(`${base}/api/session?limit=${limit}&order=desc`, { timeoutMs: 15000 });
+  return (res?.data || []).map((s) => ({
     id: s.id,
     title: s.title,
     agent: s.agent,
@@ -556,20 +572,45 @@ async function markCodexThreadVisible(threadId) {
 }
 
 async function dshSend(a, task) {
-  // 2026-12-09: DSH 桌面版每次重启端口都会变，而配置只在启动时读一次，
-  // 导致 agents.json 更新后必须重启 gateway 才生效。这里每次投递前重读配置，
-  // 让 sync-inject-url.ps1 只改文件、不杀进程。
-  try {
-    const fresh = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    const freshDsh = fresh?.agents?.dsh;
-    if (freshDsh && typeof freshDsh.injectUrl === 'string' && freshDsh.injectUrl !== a.injectUrl) {
-      a.injectUrl = freshDsh.injectUrl;
-      log('dsh injectUrl reloaded from agents.json: ' + a.injectUrl);
+  // DSH desktop sessions cannot be resumed by `headless --session-id`.
+  // When the gateway was started by the DSH plugin, ask the plugin to inject
+  // through its host sessionController over IPC (no HTTP auth problem).
+  if (task.session && IPC_DSH) {
+    const wantWait = task.waitTurn !== false && a.injectWait !== false;
+    const timeoutMs = Number(task.timeoutMs) || 300000;
+    try {
+      const res = await ipcInject(
+        {
+          sessionId: String(task.session),
+          message: String(task.message),
+          mode: 'queue',
+          wait: wantWait,
+          timeoutMs,
+        },
+        wantWait ? timeoutMs + 30000 : 30000,
+      );
+      return {
+        sessionId: String(task.session),
+        text:
+          res?.text ||
+          (wantWait
+            ? `已投递到 DSH 会话 ${task.session}，但没有取到回复${res?.waitTimeout ? '（等待超时）' : ''}`
+            : `已投递到 DSH 会话 ${task.session}（requestId=${res?.requestId || '?'}）`),
+        meta: {
+          injected: true,
+          transport: 'dsh-plugin-ipc',
+          waited: wantWait,
+          waitTimeout: res?.waitTimeout ?? null,
+          waitError: res?.waitError ?? null,
+          requestId: res?.requestId ?? null,
+        },
+      };
+    } catch (e) {
+      log('dsh plugin IPC inject failed, falling back to headless:', String(e?.message || e));
     }
-  } catch {
-    /* 读失败就沿用内存里的配置 */
   }
-  // 续接已有会话：优先走桌面宿主里的投递口（dsh-mesh-inject 插件）。
+
+  // 续接已有会话：没有插件 IPC 时，才回退到配置里的 HTTP 投递口（旧方式）。
   // CLI 的 `headless --session-id` 只能续 headless 自己建的会话，桌面会话跑在
   // cordis preset 下会被一次性 runner 拒绝；宿主的 sessionController.prompt 不挑 preset。
   if (task.session && a.injectUrl) {
@@ -607,13 +648,10 @@ async function dshSend(a, task) {
     }
   }
 
-  if (!a.exe || !a.cliPath) {
-    throw new Error(
-      'dsh adapter needs "exe" and "cliPath" in agents.json (see agents.example.json)',
-    );
-  }
-  const exe = a.exe;
-  const cliPath = a.cliPath;
+  const exe = a.exe || 'D:\\DSH\\DeepSeek Harness.exe';
+  const cliPath =
+    a.cliPath ||
+    'D:\\DSH\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js';
   const args = ['--expose-internals', cliPath];
   if (a.profile) args.push('--profile', a.profile);
   args.push('headless');
@@ -743,6 +781,8 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         machine: MACHINE,
         version: VERSION,
+        ipc: IPC_DSH,
+        managedBy: process.env.AGENT_MESH_MANAGED_BY || null,
         uptimeSec: Math.floor((Date.now() - START_AT) / 1000),
         agents: Object.keys(cfg.agents || {}),
         remotes: Object.keys(cfg.remotes || {}),

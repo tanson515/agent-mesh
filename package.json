@@ -1,37 +1,10 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.1.0",
-  "description": "Any agent, any machine: dispatch tasks to DSH, opencode, Hermes or Codex - local or across machines - over one HTTP API.",
+  "version": "0.2.0",
+  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
-  "bin": {
-    "agent-mesh": "./mesh.mjs",
-    "agent-mesh-gateway": "./gateway.mjs"
-  },
-  "files": [
-    "gateway.mjs",
-    "mesh.mjs",
-    "mesh-mcp.mjs",
-    "dashboard.html",
-    "agents.example.json",
-    "README.md",
-    "LICENSE"
-  ],
-  "engines": {
-    "node": ">=18"
-  },
-  "scripts": {
-    "start": "node gateway.mjs",
-    "check": "node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs"
-  },
-  "keywords": [
-    "ai-agents",
-    "agent-orchestration",
-    "mcp",
-    "opencode",
-    "hermes",
-    "codex",
-    "task-queue"
-  ],
+  "license": "MIT",
+  "author": "tanson515",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tanson515/agent-mesh.git"
@@ -40,5 +13,60 @@
   "bugs": {
     "url": "https://github.com/tanson515/agent-mesh/issues"
   },
-  "license": "MIT"
+  "bin": {
+    "agent-mesh": "./mesh.mjs",
+    "agent-mesh-gateway": "./gateway.mjs",
+    "agent-mesh-mcp": "./mesh-mcp.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./gateway": "./gateway.mjs",
+    "./mesh": "./mesh.mjs",
+    "./mesh-mcp": "./mesh-mcp.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "gateway.mjs",
+    "mesh.mjs",
+    "mesh-mcp.mjs",
+    "dashboard.html",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "docs",
+    "CHANGELOG.md",
+    "agents.example.json",
+    "start-mesh.ps1"
+  ],
+  "engines": {
+    "node": ">=18",
+    "dsh": ">=0.2.3"
+  },
+  "scripts": {
+    "start": "node gateway.mjs",
+    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs",
+    "test": "node test/plugin.test.mjs"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "ai-agents",
+    "agent-orchestration",
+    "multi-agent",
+    "agent-mesh",
+    "mcp",
+    "opencode",
+    "hermes",
+    "codex",
+    "task-queue"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

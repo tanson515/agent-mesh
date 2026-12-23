@@ -18,13 +18,25 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Syntax check
         run: |
-          for f in *.mjs; do
+          for f in *.mjs index.js; do
             echo "checking $f"
             node --check "$f"
           done
       - name: Validate example config
         run: |
           node -e "JSON.parse(require('fs').readFileSync('agents.example.json','utf8')); console.log('agents.example.json ok')"
+      - name: Validate plugin manifest and locales
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));if(!p.dsh||!p.dsh.bundle||!p.dsh.bundle.patch)throw new Error('missing dsh.bundle.patch');if(p.private)throw new Error('package is private');if(!p.engines||!p.engines.dsh)throw new Error('missing engines.dsh');JSON.parse(fs.readFileSync('locale/en.json','utf8'));JSON.parse(fs.readFileSync('locale/zh.json','utf8'));console.log('plugin manifest ok')"
+          test -f cordis.patch.yml
+          test -f index.js
+          test -f icon.svg
+      - name: DSH injection helper syntax
+        run: |
+          node --check index.js
+      - name: Plugin + gateway IPC end-to-end test
+        run: |
+          node test/plugin.test.mjs
       - name: Dashboard is valid HTML
         run: |
           grep -q '<!doctype html>' dashboard.html

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent Mesh 任务总线",
+    "description": "跨 agent、跨机器的任务总线：把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex 等 agent，带实时看板、内置网关和 DSH 会话投递。",
+    "detail": "docs/DETAIL.md"
+  }
+}

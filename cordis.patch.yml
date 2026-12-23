@@ -1,0 +1,4 @@
+- insert:
+    - id: agent-mesh
+      name: '@tanson515/agent-mesh'
+      config: {}

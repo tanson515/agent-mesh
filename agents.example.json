@@ -26,8 +26,7 @@
       "type": "dsh",
       "exe": "DeepSeek Harness",
       "cliPath": "/path/to/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js",
-      "cwd": "/path/to/workspace",
-      "injectUrl": "http://127.0.0.1:3560/dsh-mesh/inject"
+      "cwd": "/path/to/workspace"
     }
   },
   "remotes": {}

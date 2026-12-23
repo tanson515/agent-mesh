@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent Mesh",
+    "description": "Cross-agent, cross-machine task bus with a live dashboard and built-in DSH session injection; bundles and auto-starts the gateway.",
+    "detail": "docs/DETAIL.md"
+  }
+}
