@@ -10,7 +10,7 @@
 - **再追加（真实重跑又抓到）**：消息已能 6 秒内返回，但拿到的是半句进度「我会再做一次严格只读复查…」，不是最终答复。v2 的中间 assistant 消息也带 `finish:"tool-calls"`，旧逻辑 `Boolean(latest.finish)` 把任意 finish 当结束。修复为：`finish` 为 `tool-calls`（兼容 `tool_calls`）时绝不提前返回，只认非 tool-calls 的终结原因（如 `stop`）或其后的本轮 `idle`；无 finish 的旧格式才退回“有文本且无运行中工具”。实测最终 `stop` 长答复 1.7K 字被完整取回。
 - **同轮最终追加**：拿到的是最终答复但只剩开头 84 字、句子中断。真实 v2 会在正文仍流式写入时先暴露 `finish:"stop"`（`time.completed` 尚未落）；实测约 2.6 秒后正文写全并在末尾追加 `type:"idle"`。现对 v2 只在「最新 assistant 之后出现本轮 idle」才取回正文；不再用 finish=stop 提前收工。v1 没有 idle，继续按 finish/tool 回退。
 - **回归**：新增 `test/opencode.test.mjs`，真实启动 gateway 对接假 opencode v2 HTTP 服务（初始正好 50 条消息、先返回 `finish:"tool-calls"` 中间消息、400ms 后先给只含半句且 `finish:"stop"` 的流式消息、再过 250ms 才补全正文并追加 `idle`、窗口始终截断到 50 条），断言续接已有 `session` 走 `/api/session/:id/prompt`、携带 Basic 认证、旧 `/session/` 路由零命中、不把中间进度或半截正文当完成、窗口满时仍能拿到完整最终回复；`npm test` 同时跑 DSH IPC 插件测试与此回归。
-- **范围**：本提交把本机已部署的 opencode 认证 + v2 轮询热修一并纳入公开源码（此前只热修在安装目录，导致公开 0.2.0 包缺少它）；不含其他改动。npm 包发布待登录 npm 后执行。
+- **范围**：本提交把本机已部署的 opencode 认证 + v2 轮询热修一并纳入公开源码（此前只热修在安装目录，导致公开 0.2.0 包缺少它）；不含其他改动。0.2.1 已于 2026-12-25 发布到 npm 官方源（staged publishing，经安全密钥批准）。
 
 ## 2026-12-23
 
