@@ -82,10 +82,17 @@ try {
       // only the later stop message is the final reply. Returning the progress text early
       // is the third live bug (wrong "finished" check).
       pendingReply = setTimeout(() => {
-        messages.push({
+        const finalMessage = {
           id: 'new-reply', type: 'assistant', finish: 'stop', time: { created: 2001 },
-          content: [{ type: 'text', text: 'v2 续接成功：' + String(body.text || '') }],
-        })
+          content: [{ type: 'text', text: 'v2 续接成功：' }],
+        }
+        messages.push(finalMessage)
+        // Real opencode first exposes finish=stop while the final text is still
+        // streaming; the body is finalized and an idle marker appended later.
+        setTimeout(() => {
+          finalMessage.content = [{ type: 'text', text: 'v2 续接成功：' + String(body.text || '') }]
+          messages.push({ id: 'new-idle', type: 'idle', time: { created: 2002 } })
+        }, 250)
       }, 400)
       return sendJson(res, 200, { ok: true })
     }

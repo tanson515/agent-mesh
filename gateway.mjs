@@ -463,7 +463,7 @@ function opencodeMessagesAscending(messages) {
 
 // opencode 的阻塞式 /message 在服务端有约 5 分钟上限（实测两次都在 304s 断开），
 // 长任务必须用 prompt_async 投递（204 立即返回），再轮询会话消息取结果。
-async function opencodePollReply(a, base, sessionId, baseline, timeoutMs) {
+async function opencodePollReply(a, base, sessionId, baseline, timeoutMs, v2 = false) {
   const deadline = Date.now() + timeoutMs;
   let lastText = '';
   while (Date.now() < deadline) {
@@ -492,9 +492,11 @@ async function opencodePollReply(a, base, sessionId, baseline, timeoutMs) {
       // v2 的中间进度消息也可能带 finish："tool-calls" 表示还要继续调工具，不是最终回复。
       // 只有非 tool-calls 的结束原因（如 stop）或其后出现本轮 idle 才算完成。
       const finalFinish = Boolean(finish) && !/^tool[-_]?calls?$/.test(finish);
-      const finished = finalFinish || Boolean(idle);
+      // v2：finish=stop 也会先短暂出现（正文还在流式写入、time.completed 未落），
+      // 必须等本轮末尾追加 type=idle，才代表正文已定稿；v1 没有 idle 才用 finish。
+      const finished = v2 ? Boolean(idle) : (finalFinish || Boolean(idle));
       if (text && finished) return text;
-      if (text && !finish && !opencodeHasRunningTool(latest)) return text;
+      if (!v2 && text && !finish && !opencodeHasRunningTool(latest)) return text;
     }
     await sleep(2000);
   }
@@ -567,6 +569,7 @@ async function opencodeSend(a, task) {
       sessionId,
       baseline,
       Number(task.timeoutMs) || 30 * 60 * 1000,
+      true,
     );
     return { sessionId, text, meta: { mode: 'v2-poll', baselineAssistants: baseline.count } };
   }
