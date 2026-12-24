@@ -1,6 +1,6 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
   "license": "MIT",
@@ -48,7 +48,7 @@
   "scripts": {
     "start": "node gateway.mjs",
     "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs",
-    "test": "node test/plugin.test.mjs"
+    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs"
   },
   "keywords": [
     "dsh-plugin",

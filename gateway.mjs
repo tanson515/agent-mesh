@@ -29,7 +29,7 @@ const TASKS_DIR = path.join(DATA_DIR, 'tasks');
 const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
 fs.mkdirSync(TASKS_DIR, { recursive: true });
 
-let VERSION = '0.2.0';
+let VERSION = '0.2.1';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || VERSION;
 } catch {
@@ -349,41 +349,147 @@ function opencodeBase(a) {
   return `http://${a.host || '127.0.0.1'}:${a.port || OPENCODE_DEFAULT_PORT}`;
 }
 
-async function opencodeMessages(base, sessionId) {
-  const res = await jfetch(`${base}/session/${sessionId}/message`, { timeoutMs: 20000 });
-  return Array.isArray(res) ? res : [];
+// opencode v2（桌面版 2.4.x 自带的后台服务）要求 Basic 认证：用户名固定 opencode，
+// 密码在 ~/.config/opencode/service.json 的 password 字段（桌面版启动时生成并持有）。
+function opencodeAuthHeader(a) {
+  let pw = a.password || '';
+  if (!pw && a.passwordFile) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(a.passwordFile, 'utf8'));
+      pw = parsed.password || '';
+    } catch (e) {
+      log('opencode passwordFile unreadable:', String(e?.message || e));
+    }
+  }
+  return pw ? 'Basic ' + Buffer.from('opencode:' + pw).toString('base64') : null;
+}
+
+function opencodeHeaders(a) {
+  const auth = opencodeAuthHeader(a);
+  return auth ? { authorization: auth } : {};
+}
+
+// opencode v2: GET /api/session/{id}/message -> { data: [...] }；v1: GET /session/{id}/message。
+// 返回命中的 API 版本，供「续接已有会话」判断应走 /api/session/:id/prompt 还是 v1 prompt_async。
+async function opencodeReadMessages(a, base, sessionId) {
+  const v2 = await jfetch(`${base}/api/session/${sessionId}/message`, {
+    headers: opencodeHeaders(a),
+    timeoutMs: 20000,
+  }).catch(() => null);
+  if (v2 && Array.isArray(v2.data)) return { api: 'v2', messages: v2.data };
+  const v1 = await jfetch(`${base}/session/${sessionId}/message`, {
+    headers: opencodeHeaders(a),
+    timeoutMs: 20000,
+  }).catch(() => null);
+  if (Array.isArray(v1)) return { api: 'v1', messages: v1 };
+  return { api: null, messages: [] };
+}
+
+async function opencodeMessages(a, base, sessionId) {
+  return (await opencodeReadMessages(a, base, sessionId)).messages;
 }
 
 function opencodeAssistantText(message) {
-  return (message?.parts || [])
+  const parts = Array.isArray(message?.content) ? message.content : message?.parts || [];
+  return parts
     .filter((p) => p.type === 'text')
-    .map((p) => p.text)
+    .map((p) => p.text || '')
     .join('\n')
     .trim();
 }
 
+function opencodeIsAssistant(message) {
+  return message?.type === 'assistant' || message?.info?.role === 'assistant';
+}
+
+function opencodeAssistantId(message) {
+  return String(message?.id || message?.info?.id || '');
+}
+
+// opencode v2 的消息接口默认只返回最近 50 条。不能用“assistant 数量变多”判断
+// 新回复：长会话里新增回复和旧消息被挤出窗口会同时发生，数量可能保持不变。
+// 记录发送前的 assistant id 集合 + 最新时间，用“没见过的 id”识别本次新回复。
+function opencodeBaselineOf(messages) {
+  const assistants = messages.filter(opencodeIsAssistant);
+  const ids = new Set();
+  let at = 0;
+  for (const m of assistants) {
+    const id = opencodeAssistantId(m);
+    if (id) ids.add(id);
+    const t = opencodeMessageTime(m);
+    if (t > at) at = t;
+  }
+  return { count: assistants.length, ids, at };
+}
+
+function opencodeNewAssistants(ordered, baseline) {
+  const all = ordered.filter(opencodeIsAssistant);
+  if (baseline.ids.size) {
+    return all.filter((m) => {
+      const id = opencodeAssistantId(m);
+      return id ? !baseline.ids.has(id) : opencodeMessageTime(m) > baseline.at;
+    });
+  }
+  if (baseline.at > 0) return all.filter((m) => opencodeMessageTime(m) > baseline.at);
+  return all.slice(baseline.count);
+}
+
 function opencodeHasRunningTool(message) {
-  return (message?.parts || []).some((p) => p.type === 'tool' && p.state?.status === 'running');
+  const parts = Array.isArray(message?.content) ? message.content : message?.parts || [];
+  return parts.some((p) => p.type === 'tool' && p.state?.status === 'running');
+}
+
+// opencode 消息按时间升序：v2 `/api/session/:id/message` 返回 newest-first（data[0] 最新，
+// 末尾是较早消息），v1 为 oldest-first；统一按 time.created（缺失用 completed）升序，
+// 保证“最新 assistant”和“本轮 idle”判断不依赖数组方向。
+function opencodeMessageTime(m) {
+  const t = m?.time || m?.info?.time || {};
+  return Number(t.created || t.completed || 0) || 0;
+}
+
+function opencodeMessagesAscending(messages) {
+  const rows = messages.map((m, i) => ({ m, i, t: opencodeMessageTime(m) }));
+  if (!rows.some((r) => r.t > 0)) return messages.slice();
+  rows.sort((a, b) => {
+    if (a.t !== b.t) {
+      if (!a.t) return -1;
+      if (!b.t) return 1;
+      return a.t - b.t;
+    }
+    return a.i - b.i;
+  });
+  return rows.map((r) => r.m);
 }
 
 // opencode 的阻塞式 /message 在服务端有约 5 分钟上限（实测两次都在 304s 断开），
 // 长任务必须用 prompt_async 投递（204 立即返回），再轮询会话消息取结果。
-async function opencodePollReply(base, sessionId, baselineAssistants, timeoutMs) {
+async function opencodePollReply(a, base, sessionId, baseline, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let lastText = '';
   while (Date.now() < deadline) {
     let messages = [];
     try {
-      messages = await opencodeMessages(base, sessionId);
+      messages = await opencodeMessages(a, base, sessionId);
     } catch {
       await sleep(2000);
       continue;
     }
-    const assistants = messages.filter((m) => m?.info?.role === 'assistant');
-    if (assistants.length > baselineAssistants) {
-      const latest = assistants[assistants.length - 1];
+    const ordered = opencodeMessagesAscending(messages);
+    const fresh = opencodeNewAssistants(ordered, baseline);
+    if (fresh.length) {
+      // 只取发送前没见过的 assistant（按 id；没有 id 的旧接口退回时间/数量），再取其中最新一条。
+      const latest = fresh[fresh.length - 1];
       const text = opencodeAssistantText(latest);
       if (text) lastText = text;
+      // v2：assistant 带 finish，且回合结束时服务端追加 type=idle 消息；
+      // 只认最新 assistant 之后（按时间）的 idle，避免旧回合 idle 误判结束。
+      const latestIdx = ordered.indexOf(latest);
+      const idle = ordered
+        .slice(latestIdx + 1)
+        .filter((m) => m?.type === 'idle')
+        .slice(-1)[0];
+      const finished = Boolean(latest?.finish) || Boolean(idle);
+      if (text && finished) return text;
       if (text && !opencodeHasRunningTool(latest)) return text;
     }
     await sleep(2000);
@@ -393,82 +499,103 @@ async function opencodePollReply(base, sessionId, baselineAssistants, timeoutMs)
 
 async function opencodeSend(a, task) {
   const base = opencodeBase(a);
+  const headers = opencodeHeaders(a);
   let sessionId = task.session || null;
+  let apiVersion = null;
   if (!sessionId) {
-    const created = await jfetch(`${base}/api/session`, {
-      method: 'POST',
-      timeoutMs: 30000,
-      body: {
-        title: 'mesh: ' + String(task.message).replace(/\s+/g, ' ').slice(0, 60),
-        ...(task.cwd ? { location: { directory: task.cwd } } : {}),
-      },
-    });
-    sessionId = created?.data?.id || created?.id;
+    try {
+      const created = await jfetch(`${base}/api/session`, {
+        method: 'POST',
+        headers,
+        timeoutMs: 30000,
+        body: {
+          title: 'mesh: ' + String(task.message).replace(/\s+/g, ' ').slice(0, 60),
+          ...(task.cwd ? { location: { directory: task.cwd } } : {}),
+        },
+      });
+      sessionId = created?.data?.id || created?.id;
+      if (sessionId) apiVersion = 'v2';
+    } catch (e) {
+      if (!/HTTP 404/.test(String(e?.message || e))) throw e;
+      // opencode v1 兼容
+      const created = await jfetch(`${base}/session`, {
+        method: 'POST',
+        headers,
+        timeoutMs: 30000,
+        body: {},
+      });
+      sessionId = created?.id || created?.data?.id;
+      if (sessionId) apiVersion = 'v1';
+    }
     if (!sessionId) throw new Error('opencode: create session returned no id');
   }
-  const body = { parts: [{ type: 'text', text: String(task.message) }] };
-  if (task.model) body.model = task.model;
-  else if (a.model) body.model = a.model;
-  if (a.agent) body.agent = a.agent;
 
-  let baseline = 0;
-  try {
-    baseline = (await opencodeMessages(base, sessionId)).filter((m) => m?.info?.role === 'assistant')
-      .length;
-  } catch {
-    /* 新会话没有历史，忽略 */
+  let baselineMessages = [];
+  const baselineRead = await opencodeReadMessages(a, base, sessionId).catch(() => ({ api: null, messages: [] }));
+  // 指定已有会话时，新建路径不会经过 /api/session 探测；这里以实际读取到的
+  // 消息接口为准，避免拿 v1 route 去调最新 opencode 桌面端（405）。
+  if (baselineRead.api) apiVersion = baselineRead.api;
+  baselineMessages = baselineRead.messages;
+  if (!apiVersion) {
+    // 历史消息接口不可用时的只读探测（旧版有 GET /session；新版有 GET /api/session）。
+    const v2 = await jfetch(`${base}/api/session?limit=1`, { headers, timeoutMs: 10000 }).catch(() => null);
+    if (v2 && Array.isArray(v2.data)) apiVersion = 'v2';
+    else {
+      const v1 = await jfetch(`${base}/session`, { headers, timeoutMs: 10000 }).catch(() => null);
+      if (Array.isArray(v1)) apiVersion = 'v1';
+    }
   }
+  if (!apiVersion) throw new Error('opencode: cannot detect message API for session ' + sessionId);
+  const isV2 = apiVersion === 'v2';
+  const baseline = opencodeBaselineOf(baselineMessages);
 
-  let asyncAccepted = false;
-  try {
-    await jfetch(`${base}/session/${sessionId}/prompt_async`, {
+  if (isV2) {
+    // opencode v2：POST /api/session/{id}/prompt { text }，异步执行后轮询消息
+    await jfetch(`${base}/api/session/${sessionId}/prompt`, {
       method: 'POST',
-      body,
-      timeoutMs: 20000,
+      headers,
+      timeoutMs: 30000,
+      body: { text: String(task.message) },
     });
-    asyncAccepted = true;
-  } catch (e) {
-    log('opencode prompt_async unavailable, using blocking message:', String(e?.message || e));
-  }
-
-  if (asyncAccepted) {
     const text = await opencodePollReply(
+      a,
       base,
       sessionId,
       baseline,
       Number(task.timeoutMs) || 30 * 60 * 1000,
     );
-    return { sessionId, text, meta: { mode: 'async-poll', baselineAssistants: baseline } };
+    return { sessionId, text, meta: { mode: 'v2-poll', baselineAssistants: baseline.count } };
   }
 
-  const res = await jfetch(`${base}/session/${sessionId}/message`, {
+  // opencode v1：/session/{id}/prompt_async 投递后轮询
+  const body = { parts: [{ type: 'text', text: String(task.message) }] };
+  if (task.model) body.model = task.model;
+  else if (a.model) body.model = a.model;
+  if (a.agent) body.agent = a.agent;
+  await jfetch(`${base}/session/${sessionId}/prompt_async`, {
     method: 'POST',
+    headers,
     body,
-    timeoutMs: task.timeoutMs,
+    timeoutMs: 20000,
   });
-  const text = (res?.parts || [])
-    .filter((p) => p.type === 'text')
-    .map((p) => p.text)
-    .join('\n')
-    .trim();
-  return {
+  const text = await opencodePollReply(
+    a,
+    base,
     sessionId,
-    text,
-    meta: {
-      mode: 'blocking',
-      model: res?.info?.modelID,
-      provider: res?.info?.providerID,
-      cost: res?.info?.cost,
-      tokens: res?.info?.tokens,
-      finish: res?.info?.finish,
-    },
-  };
+    baseline,
+    Number(task.timeoutMs) || 30 * 60 * 1000,
+  );
+  return { sessionId, text, meta: { mode: 'v1-poll', baselineAssistants: baseline.count } };
 }
 
 async function opencodeSessions(a, limit = 20) {
   const base = opencodeBase(a);
-  const res = await jfetch(`${base}/api/session?limit=${limit}&order=desc`, { timeoutMs: 15000 });
-  return (res?.data || []).map((s) => ({
+  const res = await jfetch(`${base}/api/session?limit=${limit}&order=desc`, {
+    headers: opencodeHeaders(a),
+    timeoutMs: 15000,
+  });
+  const rows = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+  return rows.map((s) => ({
     id: s.id,
     title: s.title,
     agent: s.agent,
