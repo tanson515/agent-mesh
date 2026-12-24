@@ -22,6 +22,7 @@ const gatewayFile = path.join(import.meta.dirname, '..', 'gateway.mjs')
 const auth = 'Basic ' + Buffer.from('opencode:test-secret').toString('base64')
 let gateway
 let opencodeServer
+let pendingReply
 
 async function freePort() {
   return await new Promise((resolve, reject) => {
@@ -77,10 +78,15 @@ try {
         id: 'new-tool', type: 'assistant', finish: 'tool-calls', time: { created: 2000 },
         content: [{ type: 'text', text: '先查核实' }],
       })
-      messages.push({
-        id: 'new-reply', type: 'assistant', finish: 'stop', time: { created: 2001 },
-        content: [{ type: 'text', text: 'v2 续接成功：' + String(body.text || '') }],
-      })
+      // The first assistant message after a prompt is an intermediate tool-calls message;
+      // only the later stop message is the final reply. Returning the progress text early
+      // is the third live bug (wrong "finished" check).
+      pendingReply = setTimeout(() => {
+        messages.push({
+          id: 'new-reply', type: 'assistant', finish: 'stop', time: { created: 2001 },
+          content: [{ type: 'text', text: 'v2 续接成功：' + String(body.text || '') }],
+        })
+      }, 400)
       return sendJson(res, 200, { ok: true })
     }
     if (pathname === '/api/session' && req.method === 'GET') {
@@ -143,6 +149,7 @@ try {
     gateway.kill()
     await Promise.race([new Promise((resolve) => gateway.once('exit', resolve)), sleep(2000)])
   }
+  clearTimeout(pendingReply)
   if (opencodeServer) await new Promise((resolve) => opencodeServer.close(resolve))
   fs.rmSync(root, { recursive: true, force: true })
 }

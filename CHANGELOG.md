@@ -7,7 +7,8 @@
 - **根因**：`gateway.mjs` 的 `opencodeSend` 只在「新建会话」成功访问 `/api/session` 时置 `isV2=true`；任务带 `session` 续接已有会话时跳过了版本判定，`isV2=false` 导致走旧版 `POST /session/{id}/prompt_async`。当前 opencode 桌面版 v2 不支持该旧路由，返回 HTTP 405，消息没有送达；新建会话路径不受影响。
 - **修复**：抽出 `opencodeReadMessages`，读取已有会话历史时同时返回命中的 API 版本（v2 `/api/session/:id/message` 的 `{data:[]}`，或 v1 数组）；`opencodeSend` 对指定会话先读历史、以实际命中的版本决定发送路由，无历史可判时只做 `GET /api/session?limit=1` / `GET /session` 只读探测。v2 发送继续用 `POST /api/session/:id/prompt {text}` + 轮询，v1 保留 `prompt_async` 旧路。
 - **同轮实测追加**：405 修复后，真实长会话发消息已成功、opencode 也回了，但任务仍一直 `running`。原因是 v2 消息接口默认只返回最近 50 条，新增 assistant 回复的同时旧消息被挤出窗口，assistant 数量不变；`opencodePollReply` 用“assistant 数量 > 发送前基线”判断新回复，永远不成立。改为保存发送前的 assistant `id` 集合 + 最新时间（`opencodeBaselineOf` / `opencodeNewAssistants`），按“没见过的 id”认新回复；无 id 旧接口退回时间或数量判断。结果里的 `baselineAssistants` 仅作统计。
-- **回归**：新增 `test/opencode.test.mjs`，真实启动 gateway 对接假 opencode v2 HTTP 服务（初始正好 50 条消息、回复后仍截断到 50 条），断言续接已有 `session` 走 `/api/session/:id/prompt`、携带 Basic 认证、返回 v2-poll 结果，旧 `/session/` 路由零命中，且窗口满时仍能拿到新回复；`npm test` 同时跑 DSH IPC 插件测试与此回归。
+- **再追加（真实重跑又抓到）**：消息已能 6 秒内返回，但拿到的是半句进度「我会再做一次严格只读复查…」，不是最终答复。v2 的中间 assistant 消息也带 `finish:"tool-calls"`，旧逻辑 `Boolean(latest.finish)` 把任意 finish 当结束。修复为：`finish` 为 `tool-calls`（兼容 `tool_calls`）时绝不提前返回，只认非 tool-calls 的终结原因（如 `stop`）或其后的本轮 `idle`；无 finish 的旧格式才退回“有文本且无运行中工具”。实测最终 `stop` 长答复 1.7K 字被完整取回。
+- **回归**：新增 `test/opencode.test.mjs`，真实启动 gateway 对接假 opencode v2 HTTP 服务（初始正好 50 条消息、先返回 `finish:"tool-calls"` 的中间消息、400ms 后才返回 `finish:"stop"` 最终答复、窗口始终截断到 50 条），断言续接已有 `session` 走 `/api/session/:id/prompt`、携带 Basic 认证、旧 `/session/` 路由零命中、不把中间进度当完成、窗口满时仍能拿到完整最终回复；`npm test` 同时跑 DSH IPC 插件测试与此回归。
 - **范围**：本提交把本机已部署的 opencode 认证 + v2 轮询热修一并纳入公开源码（此前只热修在安装目录，导致公开 0.2.0 包缺少它）；不含其他改动。npm 包发布待登录 npm 后执行。
 
 ## 2026-12-23

@@ -488,9 +488,13 @@ async function opencodePollReply(a, base, sessionId, baseline, timeoutMs) {
         .slice(latestIdx + 1)
         .filter((m) => m?.type === 'idle')
         .slice(-1)[0];
-      const finished = Boolean(latest?.finish) || Boolean(idle);
+      const finish = String(latest?.finish || latest?.info?.finish || '').toLowerCase();
+      // v2 的中间进度消息也可能带 finish："tool-calls" 表示还要继续调工具，不是最终回复。
+      // 只有非 tool-calls 的结束原因（如 stop）或其后出现本轮 idle 才算完成。
+      const finalFinish = Boolean(finish) && !/^tool[-_]?calls?$/.test(finish);
+      const finished = finalFinish || Boolean(idle);
       if (text && finished) return text;
-      if (text && !opencodeHasRunningTool(latest)) return text;
+      if (text && !finish && !opencodeHasRunningTool(latest)) return text;
     }
     await sleep(2000);
   }
