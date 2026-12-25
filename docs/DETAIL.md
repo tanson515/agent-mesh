@@ -1,6 +1,6 @@
 # Agent Mesh
 
-跨 agent、跨机器的任务总线。任意 agent 或脚本可以通过一个 HTTP 接口，把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex 等 agent 并取回结果；浏览器看板实时显示所有调用。
+跨 agent、跨机器的任务总线。任意 agent 或脚本可以通过一个 HTTP 接口，把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex、Antigravity（CLI / 桌面）等 agent 并取回结果；浏览器看板实时显示所有调用。
 
 ## 这个插件带什么
 
@@ -11,6 +11,7 @@
 - **DSH 桌面会话续接**：插件自动启动 gateway，并通过父进程 IPC 调用 `sessionController.prompt`，让桌面会话继续处理任务
 - **实时看板**：`http://127.0.0.1:4317/dashboard`
 - **CLI / MCP**：`agent-mesh`、`agent-mesh-gateway`、`agent-mesh-mcp`，以及包内 `mesh.mjs` / `mesh-mcp.mjs`
+- **Antigravity 适配器（0.2.2）**：`antigravity`（`agy` CLI headless，stream-json）；`antigravity-desktop`（桌面 App 会话，通过包内 `antigravity-sidecar` 桥以用户身份 `--as-user` 发消息）
 
 ## 安装与运行
 
@@ -38,7 +39,8 @@
 ```
 
 - `token` 为空只允许本机回环访问；跨机时两端设置同一个随机 token 并监听局域网地址
-- 可加 `opencode` / `hermes` / `codex` 等类型，详见包内 README
+- 可加 `opencode` / `hermes` / `codex` / `antigravity` / `antigravity-desktop` 等类型，详见包内 README
+- Antigravity 桌面版需先运行 `agent-mesh-antigravity-sidecar` 安装桥（App 的 Automations 页会出现 `agent-mesh bridge`）；CLI 版需先安装并登录 `agy`
 - 环境变量：`AGENT_MESH_CONFIG`、`AGENT_MESH_DATA_DIR`、`AGENT_MESH_PORT`、`AGENT_MESH_HOST`、`AGENT_MESH_TOKEN`、`DSH_HOME`
 
 ## 接口
@@ -51,6 +53,7 @@
 
 - gateway 默认只监听本机回环；非回环请求必须带 Bearer token
 - 插件托管的 gateway 通过父进程 IPC 注入 DSH 会话，不开放新的免鉴权接口
+- Antigravity sidecar 桥只监听 127.0.0.1 并校验 bridge token；它只为已启用的 Antigravity sidecar 工作
 - 配置文件可能含 token/机器地址，不要提交到公开仓库
 
 ## 相关链接

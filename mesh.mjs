@@ -6,6 +6,8 @@
  *   node mesh.mjs agents
  *   node mesh.mjs sessions opencode [--limit 20]
  *   node mesh.mjs send opencode "帮我看下项目状态"
+ *   node mesh.mjs send antigravity "让 CLI 查一下项目状态"
+ *   node mesh.mjs send antigravity-desktop "接着桌面会话继续做"
  *   node mesh.mjs send d70/opencode "在 D70 上跑一下测试" --session ses_xxx
  *   node mesh.mjs wait t_xxx            # 等任务结束并打印结果
  *   node mesh.mjs tasks [--limit 20] [--agent opencode]
@@ -84,7 +86,7 @@ try {
     case 'agents': {
       const d = await api('/agents');
       console.log(`machine: ${d.machine}`);
-      for (const a of d.agents) console.log(`  ${a.id.padEnd(12)} ${a.type.padEnd(9)} ${a.cwd || ''}`);
+      for (const a of d.agents) console.log(`  ${a.id.padEnd(20)} ${String(a.type || '').padEnd(20)} ${a.cwd || ''}`);
       for (const r of d.remotes) console.log(`  ${r.id + '/…'.padEnd(11)} remote    ${r.online ? 'online ' + r.rttMs + 'ms' : 'OFFLINE ' + (r.error || '')}`);
       break;
     }

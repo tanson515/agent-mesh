@@ -802,11 +802,406 @@ async function dshSend(a, task) {
   return { sessionId: task.session || null, text: String(r.stdout || '').trim(), meta: { stderr: String(r.stderr || '').slice(-2000) } };
 }
 
+// ---------------------------------------------------------------- antigravity (CLI: agy headless)
+
+function antigravityTail(s, n = 800) {
+  const t = String(s || '');
+  return t.length > n ? t.slice(-n) : t;
+}
+
+function antigravityCliCommand(a) {
+  if (a.command) return a.command;
+  const fromEnv = process.env.AGY_CLI_PATH || process.env.AGY_EXE;
+  if (fromEnv) return fromEnv;
+  const local = path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe');
+  if (process.env.LOCALAPPDATA && fs.existsSync(local)) return local;
+  return 'agy';
+}
+
+// Run agy with stdout read line-by-line. stream-json step_update events can carry
+// entire tool outputs, so we must not accumulate the whole stdout in memory.
+function runAgyStream(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin, onLine } = {}) {
+  return new Promise((resolve) => {
+    let p;
+    try {
+      p = spawn(cmd, args, {
+        cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
+        env: { ...process.env, ...(env || {}) },
+        windowsHide: true,
+      });
+    } catch (e) {
+      return resolve({ code: -1, stderr: String(e.message || e) });
+    }
+    let err = '';
+    let buf = '';
+    let settled = false;
+    let timer = null;
+    const finish = (code, extra = '') => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ code, stderr: err + extra });
+    };
+    const flushLine = (line) => {
+      const s = String(line).replace(/\r$/, '');
+      if (!s.trim()) return;
+      try {
+        onLine?.(s);
+      } catch {
+        /* parser errors belong to the caller */
+      }
+    };
+    p.stdin?.on('error', () => {});
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        flushLine(line);
+      }
+      if (buf.length > 4 * 1024 * 1024) {
+        buf = '';
+        err += '\n[gateway] dropped oversized stdout line';
+      }
+    });
+    p.stderr.on('data', (d) => {
+      err += d;
+      if (err.length > 32768) err = err.slice(-16384);
+    });
+    p.on('error', (e) => finish(-1, '\n[gateway] spawn error: ' + e.message));
+    p.on('close', (code) => {
+      if (buf.trim()) flushLine(buf);
+      buf = '';
+      finish(code ?? -1);
+    });
+    if (Number(timeoutMs) > 0) {
+      timer = setTimeout(() => {
+        try {
+          p.kill();
+        } catch {}
+        if (process.platform === 'win32' && p.pid) {
+          try {
+            spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          } catch {}
+        }
+        finish(-1, '\n[gateway] timeout after ' + timeoutMs + 'ms');
+      }, timeoutMs);
+    }
+    try {
+      if (stdin !== undefined) p.stdin.write(String(stdin));
+      p.stdin.end();
+    } catch {}
+  });
+}
+
+async function antigravitySend(a, task) {
+  const timeoutMs = Math.max(1000, Number(task.timeoutMs) || Number(a.timeoutMs) || DEFAULT_TIMEOUT);
+  // Give the CLI its own (slightly smaller) deadline so it can emit a structured
+  // ERROR result instead of being killed by the gateway timer.
+  const cliGraceMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs * 0.1)));
+  const cliTimeoutMs = Math.max(500, timeoutMs - cliGraceMs);
+  const args = [];
+  if (Array.isArray(a.commandArgs)) args.push(...a.commandArgs.map(String));
+  args.push('--input-format', 'stream-json', '--output-format', 'stream-json');
+  if (task.session) args.push('--conversation', String(task.session));
+  const model = task.model || a.model;
+  if (model) args.push('--model', String(model));
+  if (a.effort) args.push('--effort', String(a.effort));
+  if (a.agent) args.push('--agent', String(a.agent));
+  if (a.mode) args.push('--mode', String(a.mode));
+  if (a.sandbox === true) args.push('--sandbox');
+  if (a.skipPermissions === true) args.push('--dangerously-skip-permissions');
+  if (a.disableSlashCommands !== false) args.push('--disable-slash-commands');
+  args.push('--print-timeout', `${Math.max(1, Math.floor(cliTimeoutMs / 1000))}s`);
+  const cwd = task.cwd || a.cwd;
+  const stdin = JSON.stringify({ event: 'user', message: { content: String(task.message) } }) + '\n';
+  let result = null;
+  let events = 0;
+  let parseErrors = 0;
+  const r = await runAgyStream(antigravityCliCommand(a), args, {
+    cwd,
+    timeoutMs,
+    stdin,
+    onLine(line) {
+      events += 1;
+      let ev = null;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        parseErrors += 1;
+        return;
+      }
+      if (ev && ev.event === 'result' && ev.result && typeof ev.result === 'object') result = ev.result;
+    },
+  });
+  if (!result) {
+    throw new Error(
+      `antigravity CLI returned no result event (exit ${r.code})${r.stderr ? ': ' + antigravityTail(r.stderr) : ''}`,
+    );
+  }
+  // agy can exit 0 with result.status ERROR (invalid model, 503, print timeout
+  // partial output...). Only SUCCESS is a success.
+  if (r.code !== 0 || result.status !== 'SUCCESS') {
+    const detail = result.error || antigravityTail(r.stderr) || `exit ${r.code}`;
+    throw new Error(`antigravity ${result.status || 'FAILED'} (exit ${r.code}): ${detail}`);
+  }
+  return {
+    sessionId: result.conversation_id || task.session || null,
+    text: String(result.response ?? '').trim(),
+    meta: {
+      transport: 'agy-cli',
+      status: result.status,
+      durationSeconds: result.duration_seconds ?? null,
+      numTurns: result.num_turns ?? null,
+      usage: result.usage || null,
+      structuredOutput: result.structured_output ?? null,
+      events,
+      parseErrors,
+      stderr: antigravityTail(r.stderr, 2000),
+    },
+  };
+}
+
+// ---------------------------------------------------------------- antigravity (desktop App via sidecar bridge)
+
+const ANTIGRAVITY_APP_DATA = path.join(os.homedir(), '.gemini', 'antigravity');
+
+function antigravityStep(r) {
+  const n = Number(r?.step_index);
+  return Number.isFinite(n) ? n : -1;
+}
+
+function antigravityMaxStep(rows) {
+  let m = -1;
+  for (const r of rows) m = Math.max(m, antigravityStep(r));
+  return m;
+}
+
+function antigravityTranscriptRows(appDataDir, conversationId) {
+  const file = path.join(appDataDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  let raw = '';
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      rows.push(JSON.parse(line));
+    } catch {
+      /* a partially written trailing line is normal while a turn is running */
+    }
+  }
+  return rows;
+}
+
+function antigravityFindUserStep(rows, baselineStep) {
+  for (const r of rows) {
+    if (
+      antigravityStep(r) > baselineStep &&
+      r.source === 'USER_EXPLICIT' &&
+      r.type === 'USER_INPUT' &&
+      (r.status === undefined || r.status === 'DONE')
+    ) {
+      return antigravityStep(r);
+    }
+  }
+  return null;
+}
+
+function antigravityFinalReply(rows, userStep) {
+  const cands = rows
+    .filter(
+      (r) =>
+        antigravityStep(r) > userStep &&
+        r.source === 'MODEL' &&
+        r.type === 'PLANNER_RESPONSE' &&
+        (r.status === 'DONE' || r.status === undefined),
+    )
+    .sort((x, y) => antigravityStep(x) - antigravityStep(y));
+  for (let i = cands.length - 1; i >= 0; i -= 1) {
+    if (typeof cands[i].content === 'string' && cands[i].content.trim()) return cands[i];
+  }
+  return null;
+}
+
+function antigravityBridgeFile(a) {
+  return (
+    a.bridgeFile ||
+    path.join(ANTIGRAVITY_APP_DATA, 'sidecar_data', 'agent-mesh-bridge', 'data', 'bridge.json')
+  );
+}
+
+function antigravityBridgeInfo(a) {
+  const file = antigravityBridgeFile(a);
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(
+      `antigravity-desktop: 本地 sidecar 桥未就绪（${file}: ${e.message}）。` +
+        '确认 Antigravity 桌面 App 正在运行，且 Automations 里的 agent-mesh-bridge 已启用。',
+    );
+  }
+  if (!info?.port || !info?.token) throw new Error(`antigravity-desktop: sidecar 桥信息无效（${file}）`);
+  return info;
+}
+
+async function antigravityBridgeRequest(a, pathname, { body, timeoutMs = 15000 } = {}) {
+  const info = antigravityBridgeInfo(a);
+  let r;
+  try {
+    r = await fetch(`http://127.0.0.1:${info.port}${pathname}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-agent-mesh-bridge-token': String(info.token) },
+      body: JSON.stringify(body || {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    throw new Error(`antigravity-desktop: 调用本地 sidecar 桥失败（127.0.0.1:${info.port}${pathname}）：${e.message}`);
+  }
+  const text = await r.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {}
+  if (!r.ok || json?.ok === false) {
+    throw new Error(`antigravity-desktop 桥 ${pathname} HTTP ${r.status}: ${json?.error || text.slice(0, 400)}`);
+  }
+  return json || {};
+}
+
+async function antigravityDesktopSessions(a, limit) {
+  const data = await antigravityBridgeRequest(a, '/conversations/list', {
+    body: { limit: Math.min(Math.max(Number(limit) || 20, 1), 100) },
+  });
+  const list = Array.isArray(data.conversations) ? data.conversations : [];
+  return list.map((c) => ({
+    id: c.id,
+    title: c.annotations?.title || c.state?.summary || '',
+    created: c.metadata?.createTime || null,
+    updated: c.state?.updateTime || null,
+    runState: c.state?.runState || null,
+    projectId: c.metadata?.projectId || null,
+  }));
+}
+
+async function antigravityDesktopSend(a, task) {
+  const timeoutMs = Math.max(1000, Number(task.timeoutMs) || Number(a.timeoutMs) || DEFAULT_TIMEOUT);
+  const deadline = Date.now() + timeoutMs;
+  const appDataDir = a.appDataDir || ANTIGRAVITY_APP_DATA;
+  const maxChars = Number(a.maxMessageChars) || 24000;
+  const message = String(task.message);
+  if (message.length > maxChars) {
+    throw new Error(
+      `antigravity-desktop: 消息长度 ${message.length} 字符超过上限 ${maxChars}（agentapi 走 Windows 命令行）；` +
+        '请缩短内容；CLI 适配器 antigravity 用 stdin，无此限制',
+    );
+  }
+  if (message.trimStart().startsWith('-')) {
+    throw new Error('antigravity-desktop: 消息以 "-" 开头会被 agentapi 当成参数，请调整开头后再发');
+  }
+  const model = task.model || a.model || null;
+  let sessionId = task.session ? String(task.session) : null;
+  let baselineStep = -1;
+
+  if (sessionId) {
+    const got = await antigravityBridgeRequest(a, '/conversations/get', { body: { conversationId: sessionId } });
+    const conv = got.conversation;
+    if (!conv) throw new Error(`antigravity-desktop: 会话 ${sessionId} 不存在`);
+    const runState = conv?.state?.runState;
+    if (runState !== 'RUN_STATE_IDLE') {
+      throw new Error(
+        `antigravity-desktop: 会话 ${sessionId} 现在是 ${runState || '未知状态'}，不到空闲；本次没有发送消息，请等它跑完再派`,
+      );
+    }
+    baselineStep = antigravityMaxStep(antigravityTranscriptRows(appDataDir, sessionId));
+    await antigravityBridgeRequest(a, '/send-user', {
+      body: { conversationId: sessionId, message, ...(model ? { model } : {}) },
+    });
+  } else {
+    const titlePrefix = a.titlePrefix !== undefined ? String(a.titlePrefix) : 'mesh: ';
+    const title = titlePrefix + message.replace(/\s+/g, ' ').slice(0, 60);
+    const created = await antigravityBridgeRequest(a, '/conversations/create', {
+      body: {
+        model: model || a.defaultModel || 'flash',
+        title,
+        prompt: [{ text: message }],
+        ...(a.projectId ? { projectId: a.projectId } : {}),
+        ...(a.environmentId ? { environmentId: a.environmentId } : {}),
+        ...(a.tags ? { tags: a.tags } : {}),
+      },
+      timeoutMs: Math.min(timeoutMs, 60000),
+    });
+    const conv = created.conversation;
+    sessionId = conv?.id;
+    if (!sessionId) throw new Error('antigravity-desktop: CreateConversation 没有返回 conversation id');
+    baselineStep = -1;
+  }
+
+  let lastState = null;
+  for (;;) {
+    const got = await antigravityBridgeRequest(a, '/conversations/get', { body: { conversationId: sessionId } });
+    lastState = got.conversation?.state?.runState || null;
+    const rows = antigravityTranscriptRows(appDataDir, sessionId);
+    const userStep = antigravityFindUserStep(rows, baselineStep);
+    if (lastState === 'RUN_STATE_IDLE' && userStep !== null) {
+      const reply = antigravityFinalReply(rows, userStep);
+      if (reply) {
+        // settle: the state must still be IDLE and no new step may have landed
+        await sleep(300);
+        const again = await antigravityBridgeRequest(a, '/conversations/get', { body: { conversationId: sessionId } });
+        const rows2 = antigravityTranscriptRows(appDataDir, sessionId);
+        const userStep2 = antigravityFindUserStep(rows2, baselineStep);
+        const reply2 = userStep2 !== null ? antigravityFinalReply(rows2, userStep2) : null;
+        if (
+          again?.conversation?.state?.runState === 'RUN_STATE_IDLE' &&
+          reply2 &&
+          antigravityMaxStep(rows2) === antigravityMaxStep(rows)
+        ) {
+          return {
+            sessionId,
+            text: String(reply2.content).trim(),
+            meta: {
+              transport: 'antigravity-desktop',
+              role: 'USER_INPUT',
+              userStep: userStep2,
+              replyStep: antigravityStep(reply2),
+              model: reply2.model || null,
+              runState: 'RUN_STATE_IDLE',
+              usage: {
+                inputTokens: reply2.input_tokens ?? null,
+                cacheReadTokens: reply2.cache_read_tokens ?? null,
+                outputTokens: reply2.output_tokens ?? null,
+              },
+              toolCalls: Array.isArray(reply2.tool_calls) ? reply2.tool_calls.length : 0,
+            },
+          };
+        }
+        continue;
+      }
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `antigravity-desktop: 等回复超时（${timeoutMs}ms），会话 ${sessionId} state=${lastState}；` +
+          '注意这一轮可能仍在运行（没有取消接口）',
+      );
+    }
+    await sleep(1000);
+  }
+}
+
 const ADAPTERS = {
   opencode: opencodeSend,
   hermes: hermesSend,
   codex: codexSend,
   dsh: dshSend,
+  antigravity: antigravitySend,
+  'antigravity-desktop': antigravityDesktopSend,
 };
 
 // ---------------------------------------------------------------- dispatch
@@ -972,6 +1367,9 @@ const server = http.createServer(async (req, res) => {
       const limit = Number(url.searchParams.get('limit') || 20);
       if (a.type === 'opencode') {
         return sendJson(res, 200, { agent: id, supported: true, sessions: await opencodeSessions(a, limit) });
+      }
+      if (a.type === 'antigravity-desktop') {
+        return sendJson(res, 200, { agent: id, supported: true, sessions: await antigravityDesktopSessions(a, limit) });
       }
       return sendJson(res, 200, { agent: id, supported: false, sessions: [], note: `session listing not implemented for ${a.type}` });
     }

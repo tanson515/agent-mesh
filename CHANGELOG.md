@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26
+
+### feat: 0.2.2 — 接入 Antigravity：CLI（`agy` headless）+ 桌面 App 会话（官方 sidecar 桥，`--as-user`）
+
+- **新适配器 `antigravity`（type: antigravity）**：`agy --input-format stream-json --output-format stream-json`，stdin 一条 `{"event":"user","message":{"content":"..."}}`；`--conversation` 续聊；可配 model/effort/agent/mode/sandbox/skipPermissions/disableSlashCommands/cwd；`command` 缺省自动找 Windows `%LOCALAPPDATA%\agy\bin\agy.exe`，`commandArgs` 可加前置参数。stdout 逐行解析只保留最后一条 `event=result`（不整段攒内存）；`result.status !== "SUCCESS"`（agy 在模型错误/超时时也可能 exit 0）或找不到 result 事件一律报错；`--print-timeout` 比 gateway 超时略短，便于 CLI 自己输出结构化错误；超时 taskkill 杀进程树。
+- **新适配器 `antigravity-desktop`（type: antigravity-desktop）**：经本地 **Antigravity sidecar 桥**（只绑 127.0.0.1 + 随机 token）调 `agentapi send-message --as-user`，桌面会话收到的就是**用户身份**（`USER_INPUT`，非 `SYSTEM_MESSAGE`）；新会话用 `CreateConversation` 出现在桌面 App 列表；续聊前查 `GetConversation` 必须 `RUN_STATE_IDLE`（忙/不存在直接报错且不发送）；等回复以“发送前 step_index 基线 → 新的 `USER_EXPLICIT/USER_INPUT` → `runState=IDLE` → 之后最后一条 `PLANNER_RESPONSE`”为准，并 300ms 复查；文本从 `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl` 读取。`/agents/:id/sessions` 支持桌面会话列表。
+- **sidecar 桥**：新增 `antigravity-sidecar/bridge.mjs`、`install.mjs`（也注册为全局 bin `agent-mesh-antigravity-sidecar`）。安装会放好 `~/.gemini/config/sidecars/agent-mesh-bridge/{bridge.mjs,sidecar.json}` 并在 `~/.gemini/config/config.json` 打开 `sidecars.agent-mesh-bridge.enabled`（先备份 config.json）；App 自动拉起，桥把 `{port,token,pid}` 写到 `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json` 供 gateway 每次调用重读；`--uninstall` 只清自己装的目录/配置/项目。
+- **配套**：`README.md` 新增 Antigravity 接入说明、`agents.example.json` 两个示例、`docs/DETAIL.md`、`locale/zh.json`、`mesh-mcp.mjs` 工具描述补上两个 agent 名并把 `serverInfo.version` 改为读取 package.json；`mesh.mjs` 输出列宽适配长名字；`package.json` 版本 0.2.2、files 加 `antigravity-sidecar`、check/test 加新文件。
+- **回归**：新增 `test/antigravity.test.mjs`（假 agy + 假 sidecar 桥，覆盖 CLI 新建/续聊/错模型(exit 1 ERROR)/缺 result 事件/超时；桌面新建/续聊忽略中间 tool-calls 进度、忙会话拒绝、会话列表、消息长度上限；CLI sessions 不支持）。`npm test` 三套全过。
+- **真实环境实测（本机 2026-12-26）**：`agy 1.6.4` 已登录；经独立 gateway（端口 4399）走 /send：CLI 新会话 12s 返回 `GATEWAY_CLI_NEW_OK`，续聊同 conversation_id、numTurns=2；错模型正确报 ERROR。桌面新建会话 6s 返回 `GATEWAY_DESKTOP_NEW_OK`（meta role=USER_INPUT、step 0→1）；续聊指定 `--model flash_lite` 3s 返回，transcript 显示 USER_INPUT（step 4→5）。测试会话已删（桌面 1 条 + CLI 4 条）。
+- **已知边界**：桌面 `agentapi` 消息走命令行（默认上限 24000 字符）；不能指定 cwd（默认 outside-of-project）；审批要人点会停在 RUNNING（无取消接口）；`transcript_full.jsonl` / `agentapi` / hub 文件都是 Antigravity 非公开契约，升级可能变。
+
 ## 2026-12-25
 
 ### fix: 0.2.1 — 续接已有 opencode v2 会话（不再误走 v1 接口；长会话也能识别新回复）

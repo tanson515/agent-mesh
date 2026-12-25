@@ -1,7 +1,7 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.2.1",
-  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
+  "version": "0.2.2",
+  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
   "license": "MIT",
   "author": "tanson515",
@@ -14,9 +14,10 @@
     "url": "https://github.com/tanson515/agent-mesh/issues"
   },
   "bin": {
-    "agent-mesh": "./mesh.mjs",
-    "agent-mesh-gateway": "./gateway.mjs",
-    "agent-mesh-mcp": "./mesh-mcp.mjs"
+    "agent-mesh": "mesh.mjs",
+    "agent-mesh-gateway": "gateway.mjs",
+    "agent-mesh-mcp": "mesh-mcp.mjs",
+    "agent-mesh-antigravity-sidecar": "antigravity-sidecar/install.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -39,7 +40,8 @@
     "docs",
     "CHANGELOG.md",
     "agents.example.json",
-    "start-mesh.ps1"
+    "start-mesh.ps1",
+    "antigravity-sidecar"
   ],
   "engines": {
     "node": ">=18",
@@ -47,8 +49,10 @@
   },
   "scripts": {
     "start": "node gateway.mjs",
-    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs",
-    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs"
+    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
+    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs",
+    "sidecar:install": "node antigravity-sidecar/install.mjs",
+    "sidecar:uninstall": "node antigravity-sidecar/install.mjs --uninstall"
   },
   "keywords": [
     "dsh-plugin",
@@ -62,6 +66,8 @@
     "opencode",
     "hermes",
     "codex",
+    "antigravity",
+    "agy",
     "task-queue"
   ],
   "dsh": {

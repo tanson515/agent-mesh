@@ -9,26 +9,33 @@
  * 注意：stdout 只能输出 JSON-RPC；日志一律走 stderr。
  */
 import process from 'node:process';
+import { readFileSync } from 'node:fs';
 
 const BASE = (process.env.AGENT_MESH_URL || 'http://127.0.0.1:4317').replace(/\/+$/, '');
 const TOKEN = process.env.AGENT_MESH_TOKEN || '';
 const log = (...a) => process.stderr.write(new Date().toISOString() + ' [mesh-mcp] ' + a.join(' ') + '\n');
+let MESH_VERSION = '0.0.0';
+try {
+  MESH_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || MESH_VERSION;
+} catch {
+  /* keep fallback */
+}
 
 const TOOLS = [
   {
     name: 'list_agents',
     description:
-      '列出 agent-mesh 里可用的 agent：本机 DSH/opencode/Hermes/Codex，以及已配置的远端机器（online/offline）。返回 machine、agents、remotes。',
+      '列出 agent-mesh 里可用的 agent：本机 DSH/opencode/Hermes/Codex/Antigravity（CLI：antigravity，桌面版：antigravity-desktop），以及已配置的远端机器（online/offline）。返回 machine、agents、remotes。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'send_task',
     description:
-      '向某个 agent 发送任务并取回结果。agent 写法：本机直接写名字（opencode/dsh/hermes/codex），跨机写 "机器名/agent"（如 d70/opencode）。默认等到任务结束再返回最终文本；长任务可先 wait=false 拿 taskId，再用 get_task 查询。',
+      '向某个 agent 发送任务并取回结果。agent 写法：本机直接写名字（opencode/dsh/hermes/codex/antigravity/antigravity-desktop），跨机写 "机器名/agent"（如 d70/opencode）。默认等到任务结束再返回最终文本；长任务可先 wait=false 拿 taskId，再用 get_task 查询。',
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: '目标 agent，如 opencode、dsh、hermes、codex、d70/opencode' },
+        agent: { type: 'string', description: '目标 agent，如 opencode、dsh、hermes、codex、antigravity（CLI）、antigravity-desktop（桌面 App）、d70/opencode' },
         message: { type: 'string', description: '任务内容' },
         session: { type: 'string', description: '可选：续聊的会话 id' },
         waitTurn: {
@@ -55,7 +62,7 @@ const TOOLS = [
   },
   {
     name: 'list_sessions',
-    description: '列出某个 agent 的最近会话（目前 opencode 支持），用于拿 session id 续聊。',
+    description: '列出某个 agent 的最近会话（opencode、antigravity-desktop 支持），用于拿 session id 续聊。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -163,7 +170,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: params?.protocolVersion || '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'agent-mesh', version: '0.2.0' },
+      serverInfo: { name: 'agent-mesh', version: MESH_VERSION },
     });
   }
   if (method === 'notifications/initialized') return;

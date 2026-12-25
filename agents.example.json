@@ -27,6 +27,13 @@
       "exe": "DeepSeek Harness",
       "cliPath": "/path/to/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js",
       "cwd": "/path/to/workspace"
+    },
+    "antigravity": {
+      "type": "antigravity",
+      "cwd": "/path/to/workspace"
+    },
+    "antigravity-desktop": {
+      "type": "antigravity-desktop"
     }
   },
   "remotes": {}
