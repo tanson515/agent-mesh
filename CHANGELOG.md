@@ -12,6 +12,10 @@
 - **真实环境实测（本机 2026-12-26）**：`agy 1.6.4` 已登录；经独立 gateway（端口 4399）走 /send：CLI 新会话 12s 返回 `GATEWAY_CLI_NEW_OK`，续聊同 conversation_id、numTurns=2；错模型正确报 ERROR。桌面新建会话 6s 返回 `GATEWAY_DESKTOP_NEW_OK`（meta role=USER_INPUT、step 0→1）；续聊指定 `--model flash_lite` 3s 返回，transcript 显示 USER_INPUT（step 4→5）。测试会话已删（桌面 1 条 + CLI 4 条）。
 - **已知边界**：桌面 `agentapi` 消息走命令行（默认上限 24000 字符）；不能指定 cwd（默认 outside-of-project）；审批要人点会停在 RUNNING（无取消接口）；`transcript_full.jsonl` / `agentapi` / hub 文件都是 Antigravity 非公开契约，升级可能变。
 
+### docs: 中英文双语 README
+
+- 新增英文完整版 `README.en.md`；中文 `README.md` 顶部加 `简体中文 | [English](README.en.md)`，英文版顶部 `[简体中文](README.md) | English`；中文命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`；两个 README 末尾加文档变更记录。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。
+
 ## 2026-12-25
 
 ### fix: 0.2.1 — 续接已有 opencode v2 会话（不再误走 v1 接口；长会话也能识别新回复）

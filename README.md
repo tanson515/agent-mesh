@@ -1,5 +1,7 @@
 # agent-mesh
 
+简体中文 | [English](README.en.md)
+
 **跨 agent、跨机器的任务中转站（任务总线）**：任意 agent 或脚本可以通过同一套简单 HTTP 接口，把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex 等 agent，取回结果，并用实时看板观察全部调用。
 
 它不只会服务 DSH。DSH 插件只是把 **网关 + DSH 会话注入** 打包在一起，让 DSH 用户装一个插件就能用；同样的网关、CLI 和 MCP 也能给其他 agent / 脚本使用。
@@ -59,6 +61,7 @@ npm install -g @tanson515/agent-mesh
 | `agent-mesh` | CLI 客户端（查看 agent、发送任务、查任务、列会话） |
 | `agent-mesh-gateway` | 单独启动 HTTP gateway |
 | `agent-mesh-mcp` | MCP stdio server（供支持 MCP 的 agent 使用） |
+| `agent-mesh-antigravity-sidecar` | 安装 / 卸载 Antigravity 桌面 sidecar 桥 |
 
 也可以在仓库里直接运行：
 
@@ -195,3 +198,7 @@ node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'));JSON.pars
 ## License
 
 MIT
+
+## 变更记录
+
+- 2026-12-26：新增中英文双语说明：中文版 `README.md`（本文件）与英文版 `README.en.md`，顶部互相提供语言切换；命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。
