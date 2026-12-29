@@ -131,7 +131,7 @@ The DSH plugin reads `$DSH_HOME/agent-mesh/agents.json` by default (override wit
 
 | DSH version | Verification | Notes |
 |---|---|---|
-| 0.3.0-rc.5 (running on this machine) | **Verified (live)** | All four `npm test` suites pass; plugin-managed gateway `/health`, `/agents/dsh/sessions`, `/send`, and cancellation of fake headless process trees tested live; `dsh` headless `--json` covered by a fake CLI test |
+| 0.3.0-rc.5 (running on this machine) | **Plugin/gateway automated tests pass; real 4317 activation pending profile upgrade** | All four `npm test` suites pass for 0.3.0 (the plugin test starts a real gateway child process with a mock DSH ctx to verify `/agents/dsh/sessions` over IPC; the headless-cancel test uses fake CLIs to verify `--json` and process-tree cancellation). This machine's 4317 gateway still runs 0.2.2; real-4317 verification follows after upgrading to 0.3.0 |
 | Other 0.3.x releases | Backward compatible (not run per release) | Accepted by `engines.dsh`; the host services used are the same as on 0.3.0-rc.5 |
 | 0.4.0-rc.2 (npm `latest`, newest on the 0.4.0 line; 2026-12-29) | **Interface/source review passed; not run live** | Read every official `docs/upgrade-guide` item (v0.4.0-alpha.1/2/3, v0.4.0-rc.2) and checked the rc.2 package types/implementation: `webServer.register`, `sessionController.prompt/state/list`, `sessionQuery.readSurface/readSession/readTitleSnapshots` and `workspaceRegistry.archivedSessionIds` are all present with the same shapes; `sessionController.list` is `(request, signal)` in both 0.3 and 0.4 |
 | 0.4.0 GA | Not released yet (as of 2026-12-29) | Smoke-test on 0.4.0 GA once available |

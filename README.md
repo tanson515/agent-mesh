@@ -131,7 +131,7 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 
 | DSH 版本 | 验证状态 | 说明 |
 |---|---|---|
-| 0.3.0-rc.5（本机运行中） | **已验证（实机）** | `npm test` 四套全过；插件托管网关 `/health`、`/agents/dsh/sessions`、`/send` 与取消 fake headless 子进程树实测；`dsh` headless `--json` 由 fake CLI 测试覆盖 |
+| 0.3.0-rc.5（本机运行中） | **插件/网关自动化测试已过；0.3.0 真实 4317 生效待 profile 升级** | 0.3.0 的 `npm test` 四套全过（plugin 测试拉起真实 gateway 子进程 + mock DSH ctx 验证 `/agents/dsh/sessions` 的 IPC 调用；headless-cancel 测试用 fake CLI 验证 `--json` 与取消子进程树）；本机 4317 目前仍运行 0.2.2，升级 0.3.0 后补真实 4317 实测 |
 | 0.3.x 其他版本 | 保留兼容（未逐版实跑） | `engines.dsh` 接受；所用宿主接口与 0.3.0-rc.5 同源 |
 | 0.4.0-rc.2（npm `latest`，当前 0.4.0 线最新；2026-12-29） | **接口/源码核对通过；未实机运行** | 逐条阅读官方 `docs/upgrade-guide`（v0.4.0-alpha.1/2/3、v0.4.0-rc.2），并核对 rc.2 包的类型/实现：`webServer.register`、`sessionController.prompt/state/list`、`sessionQuery.readSurface/readSession/readTitleSnapshots`、`workspaceRegistry.archivedSessionIds` 均存在且形状一致；`sessionController.list` 在 0.3/0.4 都是 `(request, signal)` |
 | 0.4.0 正式版 | 尚未发布（截至 2026-12-29） | 上线后需在 0.4.0 实机再冒烟一次 |
