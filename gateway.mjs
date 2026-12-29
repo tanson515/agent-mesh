@@ -29,7 +29,7 @@ const TASKS_DIR = path.join(DATA_DIR, 'tasks');
 const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
 fs.mkdirSync(TASKS_DIR, { recursive: true });
 
-let VERSION = '0.2.1';
+let VERSION = '0.3.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || VERSION;
 } catch {
@@ -70,6 +70,9 @@ function loadUserEnv(names) {
 loadUserEnv(['OPENCODE_GO_API_KEY', 'APIYI_API_KEY', 'H3_API_TOKEN', 'DEEPSEEK_API_KEY']);
 
 const tasks = new Map();
+// Per-task runtime state for locally spawned headless child processes.
+// Only child PIDs registered here may be terminated by POST /tasks/:id/cancel.
+const taskRuntime = new Map();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowIso = () => new Date().toISOString();
 const log = (...args) => console.log(nowIso(), '[gateway]', ...args);
@@ -107,7 +110,7 @@ if (typeof process.send === 'function') {
   }
 }
 
-function ipcInject(payload, timeoutMs) {
+function ipcRequest(type, payload, timeoutMs) {
   return new Promise((resolve, reject) => {
     if (!IPC_DSH) {
       reject(new Error('DSH plugin IPC channel is not available'));
@@ -120,13 +123,21 @@ function ipcInject(payload, timeoutMs) {
     }, Math.min(Math.max(Number(timeoutMs) || 30000, 1000), 3_900_000));
     ipcPending.set(id, { resolve, reject, timer });
     try {
-      process.send({ type: 'agent-mesh:inject', id, payload });
+      process.send({ type, id, payload });
     } catch (e) {
       clearTimeout(timer);
       ipcPending.delete(id);
       reject(e);
     }
   });
+}
+
+function ipcInject(payload, timeoutMs) {
+  return ipcRequest('agent-mesh:inject', payload, timeoutMs);
+}
+
+function ipcDshSessions(limit, timeoutMs = 20000) {
+  return ipcRequest('agent-mesh:dsh-sessions', { limit }, timeoutMs);
 }
 
 // ---------------------------------------------------------------- utilities
@@ -141,6 +152,14 @@ function saveTask(t) {
   } catch (e) {
     log('saveTask failed', t.id, e.message);
   }
+}
+
+// True only while the task is running with at least one live child process that
+// this gateway spawned for it. HTTP-only / DSH-IPC / remote tasks stay false.
+function isTaskCancellable(t) {
+  if (!t || t.status !== 'running') return false;
+  const rt = taskRuntime.get(t.id);
+  return Boolean(rt && rt.children && rt.children.size > 0);
 }
 
 function publicTask(t) {
@@ -160,6 +179,9 @@ function publicTask(t) {
     result: t.result || null,
     error: t.error || null,
     remoteTaskId: t.remoteTaskId || null,
+    cancellable: isTaskCancellable(t),
+    cancelledAt: t.cancelledAt || null,
+    cancelReason: t.cancelReason || null,
   };
 }
 
@@ -297,7 +319,80 @@ async function jfetch(url, { method = 'GET', body, headers = {}, timeoutMs = DEF
   }
 }
 
-function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin } = {}) {
+function trackTaskChild(task, child) {
+  if (!task || !child) return;
+  let rt = taskRuntime.get(task.id);
+  if (!rt) {
+    rt = { children: new Set() };
+    taskRuntime.set(task.id, rt);
+  }
+  rt.children.add(child);
+  const untrack = () => {
+    rt.children.delete(child);
+  };
+  child.once('close', untrack);
+  child.once('error', untrack);
+}
+
+// Kill only the given child and its descendants. Never look up processes by
+// image name: the main DSH / desktop process must never be touched.
+function killProcessTree(child) {
+  const pid = child && child.pid;
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try {
+      const tk = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      tk.on('error', () => {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+    }
+    // Safety net in case taskkill is unavailable or raced with process creation.
+    const t = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+      }
+    }, 1500);
+    t.unref?.();
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  const t = setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    }
+  }, 2000);
+  t.unref?.();
+}
+
+function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin, task } = {}) {
   return new Promise((resolve) => {
     let p;
     try {
@@ -305,10 +400,13 @@ function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin } = {
         cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
         env: { ...process.env, ...(env || {}) },
         windowsHide: true,
+        // POSIX: own process group so cancel can kill this task's whole tree.
+        detached: process.platform !== 'win32',
       });
     } catch (e) {
       return resolve({ code: -1, stdout: '', stderr: String(e.message || e) });
     }
+    trackTaskChild(task, p);
     let out = '';
     let err = '';
     let settled = false;
@@ -319,9 +417,7 @@ function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin } = {
       resolve({ code, stdout: out, stderr: err + extra });
     };
     const timer = setTimeout(() => {
-      try {
-        p.kill();
-      } catch {}
+      killProcessTree(p);
       finish(-1, '\n[gateway] timeout after ' + timeoutMs + 'ms');
     }, timeoutMs);
     p.stdout.on('data', (d) => (out += d));
@@ -631,7 +727,7 @@ async function hermesSend(a, task) {
   const model = task.model || a.model;
   if (model) args.push('-m', model);
   try {
-    const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs });
+    const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs, task });
     if (r.code !== 0) {
       throw new Error(`hermes exit ${r.code}: ${String(r.stderr || r.stdout).slice(-800)}`);
     }
@@ -653,7 +749,7 @@ async function codexSend(a, task) {
   if (task.session) args.push('resume', String(task.session));
   args.push('-');
   const cwd = task.cwd || a.cwd;
-  const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs, stdin: task.message });
+  const r = await runProc(cmd, args, { cwd, timeoutMs: task.timeoutMs, stdin: task.message, task });
   let text = '';
   try {
     if (fs.existsSync(outFile)) text = fs.readFileSync(outFile, 'utf8').trim();
@@ -703,6 +799,41 @@ async function markCodexThreadVisible(threadId) {
       db.close();
     } catch {}
   }
+}
+
+// Parse the newline-delimited JSON run stream produced by DSH headless --json.
+// DSH 0.3.0-rc.5 and 0.4.0-rc.2 share this stream shape: a `session` event with
+// sessionId at the start and a `final` event with the final text/reason at the
+// end. Returns null when stdout is not a complete JSON stream (caller falls
+// back to the legacy plain-text behavior).
+function parseDshHeadlessJson(stdout, fallbackSessionId) {
+  const lines = String(stdout || '').split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return null;
+  let sessionId = fallbackSessionId || null;
+  let final = null;
+  let events = 0;
+  for (const line of lines) {
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (!ev || typeof ev !== 'object') return null;
+    events += 1;
+    if (ev.type === 'session' && ev.sessionId) sessionId = String(ev.sessionId);
+    if (ev.type === 'final') {
+      final = ev;
+      if (ev.sessionId) sessionId = String(ev.sessionId);
+    }
+  }
+  if (!final) return null;
+  return {
+    sessionId,
+    text: typeof final.text === 'string' ? final.text : '',
+    finalReason: final.reason ?? null,
+    events,
+  };
 }
 
 async function dshSend(a, task) {
@@ -788,7 +919,7 @@ async function dshSend(a, task) {
     'D:\\DSH\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js';
   const args = ['--expose-internals', cliPath];
   if (a.profile) args.push('--profile', a.profile);
-  args.push('headless');
+  args.push('headless', '--json');
   if (task.session) args.push('--session-id', String(task.session));
   if (a.approvalPolicy) args.push('--approval-policy', a.approvalPolicy);
   args.push('-');
@@ -797,9 +928,53 @@ async function dshSend(a, task) {
     timeoutMs: task.timeoutMs,
     stdin: task.message,
     env: { ELECTRON_RUN_AS_NODE: '1' },
+    task,
   });
   if (r.code !== 0) throw new Error(`dsh exit ${r.code}: ${String(r.stderr || '').slice(-800)}`);
-  return { sessionId: task.session || null, text: String(r.stdout || '').trim(), meta: { stderr: String(r.stderr || '').slice(-2000) } };
+  const parsed = parseDshHeadlessJson(r.stdout, task.session || null);
+  if (parsed) {
+    return {
+      sessionId: parsed.sessionId || task.session || null,
+      text: parsed.text,
+      meta: {
+        transport: 'dsh-headless-json',
+        headlessJson: true,
+        events: parsed.events,
+        finalReason: parsed.finalReason,
+        stderr: String(r.stderr || '').slice(-2000),
+      },
+    };
+  }
+  return {
+    sessionId: task.session || null,
+    text: String(r.stdout || '').trim(),
+    meta: { transport: 'dsh-headless', headlessJson: false, stderr: String(r.stderr || '').slice(-2000) },
+  };
+}
+
+// DSH session listing. The DSH plugin owns the host sessionController /
+// sessionQuery / workspaceRegistry, so the gateway asks it over Node IPC.
+// A standalone gateway has no DSH host context and reports supported:false.
+async function dshSessions(a, limit = 20) {
+  const n = Math.min(Math.max(Number(limit) || 20, 1), 200);
+  if (!IPC_DSH) {
+    return {
+      supported: false,
+      sessions: [],
+      note: 'DSH session listing requires the DSH plugin-managed gateway (IPC)',
+    };
+  }
+  const rows = await ipcDshSessions(n, 20000);
+  const list = Array.isArray(rows) ? rows : Array.isArray(rows?.sessions) ? rows.sessions : [];
+  const sessions = list.slice(0, n).map((s) => ({
+    id: String(s.id),
+    title: s.title ?? null,
+    cwd: s.cwd ?? null,
+    createdAt: s.createdAt ?? null,
+    updatedAt: s.updatedAt ?? null,
+    running: Boolean(s.running),
+  }));
+  return { supported: true, sessions };
 }
 
 // ---------------------------------------------------------------- antigravity (CLI: agy headless)
@@ -820,7 +995,7 @@ function antigravityCliCommand(a) {
 
 // Run agy with stdout read line-by-line. stream-json step_update events can carry
 // entire tool outputs, so we must not accumulate the whole stdout in memory.
-function runAgyStream(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin, onLine } = {}) {
+function runAgyStream(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin, onLine, task } = {}) {
   return new Promise((resolve) => {
     let p;
     try {
@@ -828,10 +1003,13 @@ function runAgyStream(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin,
         cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
         env: { ...process.env, ...(env || {}) },
         windowsHide: true,
+        // POSIX: own process group so cancel can kill this task's whole tree.
+        detached: process.platform !== 'win32',
       });
     } catch (e) {
       return resolve({ code: -1, stderr: String(e.message || e) });
     }
+    trackTaskChild(task, p);
     let err = '';
     let buf = '';
     let settled = false;
@@ -878,14 +1056,7 @@ function runAgyStream(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin,
     });
     if (Number(timeoutMs) > 0) {
       timer = setTimeout(() => {
-        try {
-          p.kill();
-        } catch {}
-        if (process.platform === 'win32' && p.pid) {
-          try {
-            spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-          } catch {}
-        }
+        killProcessTree(p);
         finish(-1, '\n[gateway] timeout after ' + timeoutMs + 'ms');
       }, timeoutMs);
     }
@@ -924,6 +1095,7 @@ async function antigravitySend(a, task) {
     cwd,
     timeoutMs,
     stdin,
+    task,
     onLine(line) {
       events += 1;
       let ev = null;
@@ -1213,33 +1385,64 @@ function splitAgentId(id) {
   return { remote: s.slice(0, i), agent: s.slice(i + 1) };
 }
 
+function markTaskCancelled(task) {
+  const now = Date.now();
+  const ts = new Date(now).toISOString();
+  task.status = 'cancelled';
+  task.cancelledAt = ts;
+  task.cancelReason = task.cancelReason || 'user';
+  task.finishedAt = ts;
+  task.durationMs = task.startedAt ? Math.max(0, now - Date.parse(task.startedAt)) : null;
+  task.result = null;
+  task.error = null;
+  saveTask(task);
+}
+
 async function dispatchTask(task) {
   task.status = 'running';
   task.startedAt = nowIso();
+  task.cancelledAt = null;
+  task.cancelReason = null;
   saveTask(task);
   log('task start', task.id, task.agent);
+  const rt = { children: new Set() };
+  taskRuntime.set(task.id, rt);
   try {
     const { remote, agent } = splitAgentId(task.agent);
     if (remote) {
       await forwardRemote(task, remote, agent);
+      if (task.status !== 'cancelled') task.status = 'done';
     } else {
       const a = cfg.agents?.[agent];
       if (!a) throw new Error(`unknown agent "${agent}"`);
       const run = ADAPTERS[a.type];
       if (!run) throw new Error(`unsupported agent type "${a.type}" for "${agent}"`);
       const out = await run(a, task);
-      task.result = out;
-      if (out?.sessionId) task.session = out.sessionId;
-      task.status = 'done';
+      if (task.status !== 'cancelled') {
+        task.result = out;
+        if (out?.sessionId) task.session = out.sessionId;
+        task.status = 'done';
+      }
     }
   } catch (e) {
-    task.status = 'error';
-    task.error = String(e?.message || e);
-    log('task error', task.id, task.error);
+    if (task.status !== 'cancelled') {
+      task.status = 'error';
+      task.error = String(e?.message || e);
+      log('task error', task.id, task.error);
+    }
   } finally {
-    task.finishedAt = nowIso();
-    task.durationMs = task.startedAt ? Date.now() - Date.parse(task.startedAt) : null;
+    if (task.status === 'cancelled') {
+      if (!task.finishedAt) {
+        const now = Date.now();
+        task.finishedAt = new Date(now).toISOString();
+        task.durationMs = task.startedAt ? Math.max(0, now - Date.parse(task.startedAt)) : null;
+      }
+    } else {
+      task.finishedAt = nowIso();
+      task.durationMs = task.startedAt ? Date.now() - Date.parse(task.startedAt) : null;
+    }
     saveTask(task);
+    if (taskRuntime.get(task.id) === rt) taskRuntime.delete(task.id);
     log('task finish', task.id, task.status, task.durationMs + 'ms');
   }
 }
@@ -1365,6 +1568,15 @@ const server = http.createServer(async (req, res) => {
       const a = cfg.agents?.[id];
       if (!a) return sendJson(res, 404, { error: `unknown agent "${id}"` });
       const limit = Number(url.searchParams.get('limit') || 20);
+      if (a.type === 'dsh') {
+        const listed = await dshSessions(a, limit);
+        return sendJson(res, 200, {
+          agent: id,
+          supported: listed.supported,
+          sessions: listed.sessions,
+          ...(listed.note ? { note: listed.note } : {}),
+        });
+      }
       if (a.type === 'opencode') {
         return sendJson(res, 200, { agent: id, supported: true, sessions: await opencodeSessions(a, limit) });
       }
@@ -1412,6 +1624,52 @@ const server = http.createServer(async (req, res) => {
       let list = [...tasks.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
       if (agent) list = list.filter((t) => t.agent === agent);
       return sendJson(res, 200, { tasks: list.slice(0, limit).map(publicTask) });
+    }
+
+    const cancelMatch = p.match(/^\/tasks\/([^/]+)\/cancel$/);
+    if (cancelMatch && req.method === 'POST') {
+      const id = decodeURIComponent(cancelMatch[1]);
+      const t = tasks.get(id);
+      if (!t) {
+        const f = path.join(TASKS_DIR, id + '.json');
+        let disk = null;
+        try {
+          if (fs.existsSync(f)) disk = JSON.parse(fs.readFileSync(f, 'utf8'));
+        } catch {
+          /* ignore corrupt */
+        }
+        if (!disk) return sendJson(res, 404, { error: 'task not found' });
+        if (disk.status === 'cancelled') return sendJson(res, 200, publicTask(disk));
+        return sendJson(res, 409, {
+          error: 'not_cancellable',
+          taskId: id,
+          status: disk.status || null,
+          message: 'task is not running in this gateway process',
+        });
+      }
+      if (t.status === 'cancelled') return sendJson(res, 200, publicTask(t));
+      if (t.status !== 'running') {
+        return sendJson(res, 409, {
+          error: 'not_cancellable',
+          taskId: id,
+          status: t.status,
+          message: 'task is already ' + t.status,
+        });
+      }
+      const rt = taskRuntime.get(id);
+      const children = rt && rt.children ? [...rt.children] : [];
+      if (!children.length) {
+        return sendJson(res, 409, {
+          error: 'not_cancellable',
+          taskId: id,
+          status: t.status,
+          message: 'only running headless tasks started as child processes by agent-mesh can be cancelled',
+        });
+      }
+      markTaskCancelled(t);
+      for (const child of children) killProcessTree(child);
+      log('task cancel', id, 'children=' + children.map((c) => c.pid).join(','));
+      return sendJson(res, 200, publicTask(t));
     }
 
     const taskMatch = p.match(/^\/tasks\/([^/]+)$/);

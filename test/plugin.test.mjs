@@ -54,8 +54,24 @@ try {
   delete process.env.AGENT_MESH_DATA_DIR
 
   const routes = new Map()
-  const calls = { prompt: [], state: [] }
+  const calls = { prompt: [], state: [], list: [], titles: [] }
+  const listedSessions = [
+    { sessionId: 'session-newer', updatedAt: 6000, running: true, blank: false }, // live, running; cwd only in header
+    { sessionId: 'session-blank', updatedAt: 5000, running: false, blank: true, cwd: 'C:\\blank' },
+    { sessionId: 'session-archived', updatedAt: 4000, running: false, blank: false, cwd: 'C:\\archived' },
+    { sessionId: 'session-test', updatedAt: 3000, running: false, blank: false, cwd: 'C:\\work\\a' },
+    { sessionId: 'session-older', updatedAt: 2000, running: false, blank: false, cwd: 'C:\\work\\d' },
+    { sessionId: 'session-extra', updatedAt: 1000, running: false, blank: false, cwd: 'C:\\work\\e' },
+  ]
+  const titleObservations = {
+    'session-newer': { title: '新会话', createdAt: 6900, cwd: 'D:\\new' },
+    'session-test': { title: '测试会话', createdAt: 2900, cwd: 'C:\\work\\a' },
+    'session-older': { createdAt: 1900, cwd: 'C:\\work\\d' },
+  }
   const ctx = {
+    workspaceRegistry: {
+      archivedSessionIds: ['session-archived'],
+    },
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') cleanup.push(dispose)
@@ -75,8 +91,27 @@ try {
         calls.state.push(1)
         return { running: false, queue: [] }
       },
+      async list(request, signal) {
+        calls.list.push({ request, hasSignal: signal instanceof AbortSignal })
+        return { items: listedSessions }
+      },
     },
     sessionQuery: {
+      async readTitleSnapshots(ids, signal) {
+        calls.titles.push({ ids: [...ids], hasSignal: signal instanceof AbortSignal })
+        return ids.map((sessionId) => {
+          const observed = titleObservations[sessionId]
+          if (!observed) return { sessionId, status: 'rejected', reason: new Error('missing fixture') }
+          return {
+            sessionId,
+            status: 'fulfilled',
+            value: {
+              session: { id: sessionId, createdAt: observed.createdAt, cwd: observed.cwd },
+              ...(observed.title ? { title: { title: observed.title } } : {}),
+            },
+          }
+        })
+      },
       async readSurface() {
         return {
           events: [
@@ -104,7 +139,7 @@ try {
   }
 
   const plugin = await import(pathToFileURL(path.join(import.meta.dirname, '..', 'index.js')).href)
-  assert.deepEqual(plugin.inject, ['webServer', 'sessionController', 'sessionQuery'])
+  assert.deepEqual(plugin.inject, ['webServer', 'sessionController', 'sessionQuery', 'workspaceRegistry'])
   plugin.apply(ctx)
 
   let health = null
@@ -123,6 +158,36 @@ try {
   assert.equal(health?.ok, true, 'gateway should become ready')
   assert.equal(health.ipc, true, 'gateway should advertise DSH IPC')
   assert.equal(health.managedBy, 'dsh-plugin')
+
+  // DSH native session list over plugin IPC: non-blank, non-archived, newest first, limit applied.
+  const listed = await (await fetch(`http://127.0.0.1:${port}/agents/dsh/sessions?limit=3`)).json()
+  assert.equal(listed.agent, 'dsh')
+  assert.equal(listed.supported, true, 'DSH session listing should be supported by the plugin-managed gateway')
+  assert.deepEqual(listed.sessions.map((s) => s.id), ['session-newer', 'session-test', 'session-older'])
+  assert.deepEqual(listed.sessions[0], {
+    id: 'session-newer',
+    title: '新会话',
+    cwd: 'D:\\new',
+    createdAt: 6900,
+    updatedAt: 6000,
+    running: true,
+  })
+  assert.equal(listed.sessions[1].title, '测试会话')
+  assert.equal(listed.sessions[1].cwd, 'C:\\work\\a')
+  assert.equal(listed.sessions[1].createdAt, 2900)
+  assert.equal(listed.sessions[1].updatedAt, 3000)
+  assert.equal(listed.sessions[1].running, false)
+  assert.equal(listed.sessions[2].title, null)
+  assert.ok(!listed.sessions.some((s) => s.id === 'session-archived' || s.id === 'session-blank'))
+  assert.equal(calls.list.length, 1)
+  assert.equal(calls.list[0].hasSignal, true)
+  assert.deepEqual(calls.list[0].request, {})
+  assert.deepEqual(calls.titles.map((x) => x.ids), [['session-newer', 'session-test', 'session-older']])
+  assert.equal(calls.titles[0].hasSignal, true)
+  // limit is clamped to 1..200; limit=1 asks titles for only one id.
+  const one = await (await fetch(`http://127.0.0.1:${port}/agents/dsh/sessions?limit=1`)).json()
+  assert.deepEqual(one.sessions.map((s) => s.id), ['session-newer'])
+  assert.deepEqual(calls.titles[1].ids, ['session-newer'])
 
   const created = await (
     await fetch(`http://127.0.0.1:${port}/send`, {

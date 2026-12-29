@@ -1,6 +1,6 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
   "license": "MIT",
@@ -45,12 +45,12 @@
   ],
   "engines": {
     "node": ">=18",
-    "dsh": ">=0.2.3"
+    "dsh": ">=0.2.3 <0.5.0-0"
   },
   "scripts": {
     "start": "node gateway.mjs",
     "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
-    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs",
+    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs && node test/headless-cancel.test.mjs",
     "sidecar:install": "node antigravity-sidecar/install.mjs",
     "sidecar:uninstall": "node antigravity-sidecar/install.mjs --uninstall"
   },

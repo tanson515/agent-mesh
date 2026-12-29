@@ -23,6 +23,8 @@ Caller (any agent / script / CLI)
 - **Cross-agent**: built-in adapters for DSH, opencode, Hermes, Codex and Antigravity (`antigravity` for the CLI; `antigravity-desktop` for the desktop app); adding an agent only takes a new entry in `agents.json`.
 - **Asynchronous tasks with persisted results**: `POST /send` returns a `taskId`; results are stored in `data/tasks/` and recent tasks remain available after a gateway restart.
 - **Live dashboard**: `http://127.0.0.1:4317/dashboard`
+- **Native DSH session listing (0.3.0)**: under the DSH plugin-managed gateway, `GET /agents/dsh/sessions?limit=20` returns recent DSH sessions (excluding archived and blank sessions); a standalone gateway has no DSH context and returns `supported:false`.
+- **Cancel a running headless task (0.3.0)**: `POST /tasks/:id/cancel` only cancels local headless child-process tasks started by agent-mesh itself (`hermes` / `codex` / `antigravity` CLI / `dsh` headless), and terminates only the child process tree registered to that task.
 - **Zero dependencies**: only Node 18+ is required; no third-party npm packages.
 - **All-in-one DSH plugin**: installing `@tanson515/agent-mesh` ships the gateway, DSH session-injection routes, dashboard, CLI and MCP bridge; DSH starts the gateway automatically when the plugin loads.
 
@@ -36,7 +38,7 @@ Search for **agent-mesh** in the DSH plugin market (entry `tanson515/agent-mesh`
 dsh plugin add @tanson515/agent-mesh
 ```
 
-Requires DSH `>= 0.2.3`. After installing and loading it (restart DSH if needed):
+Requires DSH `>= 0.2.3 < 0.5.0` (DSH 0.3.x and 0.4.x supported; see "DSH compatibility" below for the verification scope). After installing and loading it (restart DSH if needed):
 
 - The plugin starts the bundled agent-mesh gateway automatically (default `127.0.0.1:4317`)
 - It installs the DSH session-injection and read-only session-tail routes (`POST /dsh-mesh/inject`, `GET /dsh-mesh/session-tail`)
@@ -123,15 +125,33 @@ The DSH plugin reads `$DSH_HOME/agent-mesh/agents.json` by default (override wit
 - Limits: `agentapi` takes the message on the command line, so a message is capped at 24000 characters by default (`maxMessageChars` is adjustable, but too large runs into the Windows 32K limit); messages cannot start with `-`; a tool that needs approval leaves the conversation in `RUN_STATE_RUNNING` until someone clicks approve (the task times out with an error; there is no cancel API); `cwd` cannot be set (new desktop conversations default to `outside-of-project`, `workspaceUris: []`).
 - The sidecar bridge listens on `127.0.0.1` only, and every request must carry the random token from `bridge.json`. `bridge.json` lives at `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json`; the gateway re-reads it on every call, so new ports/tokens after an App restart are picked up automatically.
 
+## DSH compatibility (0.3.0)
+
+`engines.dsh`: `>=0.2.3 <0.5.0-0`. DSH validates plugin versions with `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`, so `0.4.0-rc.x` is accepted.
+
+| DSH version | Verification | Notes |
+|---|---|---|
+| 0.3.0-rc.5 (running on this machine) | **Verified (live)** | All four `npm test` suites pass; plugin-managed gateway `/health`, `/agents/dsh/sessions`, `/send`, and cancellation of fake headless process trees tested live; `dsh` headless `--json` covered by a fake CLI test |
+| Other 0.3.x releases | Backward compatible (not run per release) | Accepted by `engines.dsh`; the host services used are the same as on 0.3.0-rc.5 |
+| 0.4.0-rc.2 (npm `latest`, newest on the 0.4.0 line; 2026-12-29) | **Interface/source review passed; not run live** | Read every official `docs/upgrade-guide` item (v0.4.0-alpha.1/2/3, v0.4.0-rc.2) and checked the rc.2 package types/implementation: `webServer.register`, `sessionController.prompt/state/list`, `sessionQuery.readSurface/readSession/readTitleSnapshots` and `workspaceRegistry.archivedSessionIds` are all present with the same shapes; `sessionController.list` is `(request, signal)` in both 0.3 and 0.4 |
+| 0.4.0 GA | Not released yet (as of 2026-12-29) | Smoke-test on 0.4.0 GA once available |
+| `<0.2.3` or `>=0.5.0-0` | Rejected by `engines.dsh` | — |
+
+**Still to verify on a live 0.4 host** (this machine is still on 0.3.0-rc.5; DSH 0.4 is not installed): plugin loading and service injection (including the newly injected `workspaceRegistry`) in a 0.4 host; IPC injection and archived-session filtering for the DSH session list after the 0.4 workspace v3 migration; real `dsh` headless `--json` output plus `--session-id` / `--approval-policy` arguments. Static review found no use of DSH 0.4 removals such as `Workspace.path/status()`, `agentLoop.create`, `ctx.timer` or `sessionSearch`, and no official 0.4 upgrade item touches the interfaces this plugin uses.
+
+- **Node**: the gateway/CLI still have zero third-party dependencies and `engines.node: >=18`; the DSH plugin runs inside DSH's own Node runtime (the DSH 0.4 npm CLI itself declares `node: ^24.22.3 || >=26.13.1`; this machine runs Node 26.14.0).
+- **0.4 data note**: the first DSH 0.4 start upgrades `workspace.json` / `schedule.json` one-way to v3, which older versions refuse to read; this plugin only reads `archivedSessionIds` (through `workspaceRegistry`) and never writes those storage files; back them up per the official upgrade guide before upgrading or rolling back.
+
 ## HTTP API
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/health` | Liveness, machine name, version, agent/remote list; a plugin-managed gateway also returns `ipc: true` |
 | GET | `/agents` | Local agents + remote online status (with RTT) |
-| GET | `/agents/:id/sessions?limit=20` | Conversation list (supported by opencode and antigravity-desktop) |
+| GET | `/agents/:id/sessions?limit=20` | Conversation list (supported by opencode, antigravity-desktop and dsh; dsh requires the plugin-managed gateway) |
 | POST | `/send` | `{agent, message, session?, waitTurn?, cwd?, model?, timeoutMs?}` → `{taskId}` |
-| GET | `/tasks/:id` | Single task status/result |
+| GET | `/tasks/:id` | Single task status/result (includes `status:"cancelled"`, `cancellable`, `cancelledAt`, `cancelReason`) |
+| POST | `/tasks/:id/cancel` | Cancel a running local headless child-process task (kills only that task's child tree; see below) |
 | GET | `/tasks?limit=20&agent=` | Recent tasks |
 | GET | `/dashboard` | Live dashboard (`?token=` supported when a token is required) |
 | GET | `/dashboard/data?limit=200` | Dashboard data as JSON |
@@ -146,6 +166,68 @@ curl.exe -s http://127.0.0.1:4317/tasks/t_xxx
 ```
 
 In addition, the DSH plugin registers `POST /dsh-mesh/inject` and `GET /dsh-mesh/session-tail` on DSH's own WebServer (`auth: required`, owner Peer only); the gateway itself performs desktop-session injection over IPC and does not rely on the HTTP auth of those two routes.
+
+### DSH session listing (new in 0.3.0)
+
+`GET /agents/dsh/sessions?limit=20` (requires the **DSH plugin-managed gateway**). The gateway asks the host over Node IPC using the native `sessionController.list({}, signal)` and `sessionQuery.readTitleSnapshots(ids, signal)` — read-only; blank sessions and sessions in `workspaceRegistry.archivedSessionIds` are excluded, sorted by `updatedAt` descending. `limit` defaults to 20 (range 1..200). Timestamps are Unix epoch milliseconds (number); missing `title`/`cwd`/`createdAt` are `null`.
+
+```powershell
+curl.exe -s "http://127.0.0.1:4317/agents/dsh/sessions?limit=3"
+```
+
+```json
+{
+  "agent": "dsh",
+  "supported": true,
+  "sessions": [
+    {
+      "id": "session-6e5d4681-ec2b-41db-b6b3-e06fe6c931ad",
+      "title": "agent-mesh开发和运维",
+      "cwd": "C:\\Users\\tanso\\Documents\\deepseek-harness\\default-workspace",
+      "createdAt": 1798205240964,
+      "updatedAt": 1798221217424,
+      "running": false
+    }
+  ]
+}
+```
+
+- Fields: `id` (DSH sessionId, usable directly as `/send`'s `session`), `title`, `cwd`, `createdAt`, `updatedAt`, `running` (extra convenience field).
+- A standalone gateway (not managed by the DSH plugin, no IPC) has no DSH host context and returns `200 {"agent":"dsh","supported":false,"sessions":[],"note":"DSH session listing requires the DSH plugin-managed gateway (IPC)"}`.
+- An IPC failure/timeout (20s) uses the existing error handling and returns `500 {"error":"..."}`.
+
+### Cancelling a running task (new in 0.3.0)
+
+`POST /tasks/:id/cancel` (no body needed; same auth as `/send`). Only cancels **local headless child-process tasks started by agent-mesh itself**: `hermes`, `codex`, `antigravity` (CLI) and the `dsh` headless CLI fallback. It terminates only the process tree of the child PIDs registered to this task (Windows `taskkill /PID <pid> /T /F`; POSIX kills the task's own process group). It never kills by image name and never touches the main DSH/desktop process, DSH-injected sessions or other tasks. `opencode` HTTP, the `antigravity-desktop` sidecar bridge, `dsh` IPC/HTTP injection (`injectUrl`) and remote-forwarded tasks are not cancellable (409) and nothing is killed.
+
+Success (or repeating cancel on an already `cancelled` task) returns `200` with the same task shape as `GET /tasks/:id`:
+
+```json
+{
+  "id": "t_my123abc_def456",
+  "agent": "dsh",
+  "status": "cancelled",
+  "result": null,
+  "error": null,
+  "cancelReason": "user",
+  "cancelledAt": "2026-12-29T15:50:03.000Z",
+  "finishedAt": "2026-12-29T15:50:03.000Z",
+  "durationMs": 2995,
+  "cancellable": false
+}
+```
+
+(The actual response carries the complete task fields: `id/agent/from/status/message/session/waitTurn/cwd/createdAt/startedAt/finishedAt/durationMs/result/error/remoteTaskId/cancellable/cancelledAt/cancelReason`.)
+
+- New terminal status: `cancelled`; after cancelling, `result:null`, `error:null`; `finishedAt`/`durationMs` are fixed at cancellation time.
+- Task objects from `GET /tasks/:id`, `/tasks` and `/dashboard/data` gain `cancellable` (boolean: currently running with a registered child process), `cancelledAt` and `cancelReason`.
+- Errors: `404 {"error":"task not found"}`; `409 {"error":"not_cancellable","taskId":"...","status":"done|error|running","message":"..."}` (already finished, or running but not a local headless child-process task; stale on-disk `running` records also return 409 instead of pretending to cancel).
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:4317/tasks/t_my123abc_def456/cancel
+```
+
+**`dsh` headless new-session id (0.3.0 fix)**: headless tasks without `session` now use `--json`, parse the NDJSON `session`/`final` events, and return the new session id in `result.sessionId` (`meta.transport:"dsh-headless-json"`, `meta.headlessJson:true`). If stdout is not a complete JSON stream it falls back to the legacy behavior (`text=stdout.trim()`, `sessionId=task.session||null`, `meta.headlessJson:false`).
 
 ## DSH native tools (MCP)
 
@@ -185,6 +267,7 @@ MCP clients connect to `http://127.0.0.1:4317` by default; override with `AGENT_
 - Cross-machine use requires the same random token on both sides; do not expose port 4317 directly to the public internet.
 - The `/dsh-mesh/*` routes registered by the DSH plugin require `auth: required` and are callable by the owner Peer only.
 - DSH session injection in a plugin-managed gateway goes through parent-process IPC; no new unauthenticated HTTP entry point is opened.
+- Task cancellation only terminates the headless child process tree registered to that task; it never kills by image name. DSH-injected sessions (including the main DSH/desktop process) have no child handle, so cancelling them returns 409 and touches nothing.
 - The Antigravity sidecar bridge binds to `127.0.0.1` only and requires the random token from `bridge.json`; do not leak `bridge.json` or the whole sidecar directory.
 - `agents.json` may contain tokens / machine addresses; it is excluded by `.gitignore`.
 
@@ -201,4 +284,5 @@ MIT
 
 ## Documentation change log
 
+- 2026-12-29: 0.3.0 — added native DSH session listing (`GET /agents/dsh/sessions`, plugin IPC, read-only, excluding archived/blank sessions), cancellation of running local headless tasks (`POST /tasks/:id/cancel`, killing only that task's child process tree), and `dsh` headless `--json` new-session id; added the "DSH compatibility" matrix (0.3.0-rc.5 verified live; 0.4.0-rc.2 interface/source reviewed, not run live); `engines.dsh` changed to `>=0.2.3 <0.5.0-0`. Basis: owner instruction 2026-12-29 to upgrade agent-mesh, support DSH 0.4.0, and add DSH session listing + task cancellation; 12-29 mis-dispatch review.
 - 2026-12-26: Added the English README (`README.en.md`, this file) alongside the Chinese `README.md`, with a language switch at the top of both; added the `agent-mesh-antigravity-sidecar` row to the CLI table in the Chinese README (the sidecar bridge installer introduced in 0.2.2). Basis: the owner asked for bilingual (Chinese and English) documentation on GitHub.

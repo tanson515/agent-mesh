@@ -300,15 +300,28 @@ async function startGateway(ctx, { log, warn }) {
   child.stdout?.pipe(logStream, { end: false })
   child.stderr?.pipe(logStream, { end: false })
   child.on('message', async (msg) => {
-    if (!msg || msg.type !== 'agent-mesh:inject') return
+    if (!msg || typeof msg !== 'object') return
     const id = msg.id
-    try {
-      const result = await performInject(ctx, msg.payload || {})
-      if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: true, result })
-    } catch (error) {
-      const message = String(error?.message || error)
-      if (error?.statusCode !== 400) warn(`gateway injection failed: ${message}`)
-      if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: false, error: message })
+    if (msg.type === 'agent-mesh:inject') {
+      try {
+        const result = await performInject(ctx, msg.payload || {})
+        if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: true, result })
+      } catch (error) {
+        const message = String(error?.message || error)
+        if (error?.statusCode !== 400) warn(`gateway injection failed: ${message}`)
+        if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: false, error: message })
+      }
+      return
+    }
+    if (msg.type === 'agent-mesh:dsh-sessions') {
+      try {
+        const result = await listDshSessions(ctx, msg.payload?.limit)
+        if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: true, result })
+      } catch (error) {
+        const message = String(error?.message || error)
+        warn(`gateway dsh-sessions failed: ${message}`)
+        if (child.connected) child.send({ type: 'agent-mesh:ipc-result', id, ok: false, error: message })
+      }
     }
   })
   child.on('error', (error) => {
@@ -357,7 +370,78 @@ async function startGateway(ctx, { log, warn }) {
   }
 }
 
-export const inject = ['webServer', 'sessionController', 'sessionQuery']
+function archivedDshSessionIds(ctx) {
+  try {
+    const ids = ctx.workspaceRegistry?.archivedSessionIds
+    if (Array.isArray(ids)) return new Set(ids.map(String))
+  } catch {
+    /* fall through to the read-only file */
+  }
+  try {
+    const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const raw = JSON.parse(fs.readFileSync(path.join(dshHome, 'storages', 'workspace.json'), 'utf8'))
+    const ids = raw?.global?.archivedSessionIds
+    if (Array.isArray(ids)) return new Set(ids.map(String))
+  } catch {
+    /* no archive set available */
+  }
+  return new Set()
+}
+
+/**
+ * Read-only DSH session listing through the host's own services.
+ * DSH 0.3.0-rc.5 and 0.4.x both provide:
+ *   sessionController.list({}, signal) -> { items: SessionSummary[] }
+ *   sessionQuery.readTitleSnapshots(ids, signal) -> [{ sessionId, status, value: { session, title? } }]
+ *   workspaceRegistry.archivedSessionIds
+ * Blank and archived Sessions are omitted; sessions are returned newest first.
+ */
+async function listDshSessions(ctx, rawLimit) {
+  const limit = Math.min(Math.max(Number(rawLimit) || 20, 1), 200)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20000)
+  try {
+    const response = await ctx.sessionController.list({}, controller.signal)
+    const items = Array.isArray(response?.items) ? response.items : []
+    const archived = archivedDshSessionIds(ctx)
+    const candidates = items
+      .filter((s) => s && s.sessionId && s.blank !== true && !archived.has(String(s.sessionId)))
+      .slice(0, limit)
+    const observations = new Map()
+    if (candidates.length && typeof ctx.sessionQuery?.readTitleSnapshots === 'function') {
+      try {
+        const results = await ctx.sessionQuery.readTitleSnapshots(
+          candidates.map((s) => String(s.sessionId)),
+          controller.signal,
+        )
+        for (const entry of Array.isArray(results) ? results : []) {
+          if (entry?.status === 'fulfilled') observations.set(String(entry.sessionId), entry.value || {})
+        }
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        /* title/createdAt are optional; keep the list without them */
+      }
+    }
+    return candidates
+      .map((s) => {
+        const observed = observations.get(String(s.sessionId)) || {}
+        const header = observed.session || {}
+        return {
+          id: String(s.sessionId),
+          title: observed.title?.title ?? null,
+          cwd: s.cwd ?? header.cwd ?? null,
+          createdAt: typeof header.createdAt === 'number' ? header.createdAt : null,
+          updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : null,
+          running: Boolean(s.running),
+        }
+      })
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export const inject = ['webServer', 'sessionController', 'sessionQuery', 'workspaceRegistry']
 
 export function apply(ctx) {
   const log = (message) => {

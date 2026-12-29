@@ -23,6 +23,8 @@
 - **跨 agent**：内置 DSH、opencode、Hermes、Codex、Antigravity（CLI：`antigravity`；桌面 App：`antigravity-desktop`）适配器；新增 agent 只需在 `agents.json` 增加配置。
 - **任务异步、结果落盘**：`POST /send` 返回 `taskId`，结果保存在 `data/tasks/`，重开 gateway 后仍可查最近任务。
 - **实时看板**：`http://127.0.0.1:4317/dashboard`
+- **DSH 原生会话列表（0.3.0）**：插件托管网关下 `GET /agents/dsh/sessions?limit=20` 返回近期 DSH 会话（排除已归档与空白会话）；独立网关没有 DSH 上下文时返回 `supported:false`。
+- **运行中 headless 任务取消（0.3.0）**：`POST /tasks/:id/cancel` 只取消 agent-mesh 自己启动的本地 headless 子进程任务（`hermes` / `codex` / `antigravity` CLI / `dsh` headless），只终止该任务登记的 child 进程树。
 - **零依赖**：只需要 Node 18+，没有第三方 npm 依赖。
 - **DSH 一体插件**：安装 `@tanson515/agent-mesh` 即包含网关、DSH 会话注入路由、看板、CLI 和 MCP bridge；DSH 加载插件时会自动把网关跑起来。
 
@@ -36,7 +38,7 @@
 dsh plugin add @tanson515/agent-mesh
 ```
 
-要求 DSH `>= 0.2.3`。安装并加载（必要时重启 DSH）后：
+要求 DSH `>= 0.2.3 < 0.5.0`（已适配 DSH 0.3.x 与 0.4.x，验证范围见下方「DSH 兼容性」）。安装并加载（必要时重启 DSH）后：
 
 - 插件自动启动内置的 agent-mesh gateway（默认 `127.0.0.1:4317`）
 - 自动安装 DSH 会话注入和只读会话 tail 路由（`POST /dsh-mesh/inject`、`GET /dsh-mesh/session-tail`）
@@ -123,15 +125,33 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 - 限制：`agentapi` 走命令行，单条消息默认最多 24000 字符（`maxMessageChars` 可调，太大会撞 Windows 32K 限制）；消息不能以 `-` 开头；需要审批的工具会停在 `RUN_STATE_RUNNING` 等人点（超时报错，没有取消接口）；不能指定 `cwd`（新桌面会话默认 `outside-of-project`、`workspaceUris: []`）。
 - sidecar 桥只监听 `127.0.0.1`，每个请求要带 `bridge.json` 里的随机 token；`bridge.json` 位于 `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json`，gateway 每次调用重读（端口/token 随 App 重启变化会自动跟上）。
 
+## DSH 兼容性（0.3.0）
+
+`engines.dsh`：`>=0.2.3 <0.5.0-0`（DSH 的插件版本校验使用 `semver.satisfies(..., { includePrerelease: true })`，因此接受 `0.4.0-rc.x`）。
+
+| DSH 版本 | 验证状态 | 说明 |
+|---|---|---|
+| 0.3.0-rc.5（本机运行中） | **已验证（实机）** | `npm test` 四套全过；插件托管网关 `/health`、`/agents/dsh/sessions`、`/send` 与取消 fake headless 子进程树实测；`dsh` headless `--json` 由 fake CLI 测试覆盖 |
+| 0.3.x 其他版本 | 保留兼容（未逐版实跑） | `engines.dsh` 接受；所用宿主接口与 0.3.0-rc.5 同源 |
+| 0.4.0-rc.2（npm `latest`，当前 0.4.0 线最新；2026-12-29） | **接口/源码核对通过；未实机运行** | 逐条阅读官方 `docs/upgrade-guide`（v0.4.0-alpha.1/2/3、v0.4.0-rc.2），并核对 rc.2 包的类型/实现：`webServer.register`、`sessionController.prompt/state/list`、`sessionQuery.readSurface/readSession/readTitleSnapshots`、`workspaceRegistry.archivedSessionIds` 均存在且形状一致；`sessionController.list` 在 0.3/0.4 都是 `(request, signal)` |
+| 0.4.0 正式版 | 尚未发布（截至 2026-12-29） | 上线后需在 0.4.0 实机再冒烟一次 |
+| `<0.2.3` 或 `>=0.5.0-0` | 不支持（engines 拒绝） | — |
+
+**0.4.0 待实机验证项**（本机仍是 0.3.0-rc.5，未装 DSH 0.4）：插件在 0.4 宿主里的加载与服务注入（含新增的 `workspaceRegistry`）、IPC 注入与 DSH 会话列表的归档过滤（0.4 工作区存储升 v3 后实跑）、`dsh` headless `--json` 真实输出与 `--session-id`/`--approval-policy` 参数实跑。静态核对未发现本插件使用 0.4 移除的 `Workspace.path/status()`、`agentLoop.create`、`ctx.timer`、`sessionSearch` 等接口；官方 0.4 升级指南没有涉及本插件所用接口的破坏项。
+
+- **Node**：gateway/CLI 零第三方依赖、`engines.node: >=18` 不变；DSH 插件随 DSH 自带 Node 运行（DSH 0.4 的 npm CLI 自身声明 `node: ^24.22.3 || >=26.13.1`，本机 Node 26.14.0 满足）。
+- **0.4 数据提示**：DSH 0.4 首次启动会把 `workspace.json` / `schedule.json` 单向升到 v3，旧版无法回读；本插件只读 `archivedSessionIds`（经 `workspaceRegistry`），不写这两个存储文件；升级/回退前请按 DSH 官方指南备份。
+
 ## HTTP 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 存活、机器名、版本、agent/remote 列表；插件托管的网关还返回 `ipc: true` |
 | GET | `/agents` | 本机 agent + 远端在线状态（含 RTT） |
-| GET | `/agents/:id/sessions?limit=20` | 会话列表（opencode、antigravity-desktop 支持） |
+| GET | `/agents/:id/sessions?limit=20` | 会话列表（opencode、antigravity-desktop、dsh 支持；dsh 需插件托管网关） |
 | POST | `/send` | `{agent, message, session?, waitTurn?, cwd?, model?, timeoutMs?}` → `{taskId}` |
-| GET | `/tasks/:id` | 单任务状态/结果 |
+| GET | `/tasks/:id` | 单任务状态/结果（含 `status:"cancelled"`、`cancellable`、`cancelledAt`、`cancelReason`） |
+| POST | `/tasks/:id/cancel` | 取消运行中的本地 headless 子进程任务（只杀本任务子进程树；见下） |
 | GET | `/tasks?limit=20&agent=` | 最近任务 |
 | GET | `/dashboard` | 实时看板（需要 token 时支持 `?token=`） |
 | GET | `/dashboard/data?limit=200` | 看板数据 JSON |
@@ -146,6 +166,68 @@ curl.exe -s http://127.0.0.1:4317/tasks/t_xxx
 ```
 
 DSH 插件另外在 DSH 自己的 WebServer 上注册 `POST /dsh-mesh/inject` 与 `GET /dsh-mesh/session-tail`（`auth: required`，仅 owner Peer）；网关自身通过 IPC 完成桌面会话注入，不依赖这两个路由的 HTTP 鉴权。
+
+### DSH 会话列表（0.3.0 新增）
+
+`GET /agents/dsh/sessions?limit=20`（需 **DSH 插件托管的网关**）。网关经 Node IPC 调用宿主原生 `sessionController.list({}, signal)` 与 `sessionQuery.readTitleSnapshots(ids, signal)`，只读查询；剔除空白会话与 `workspaceRegistry.archivedSessionIds` 归档会话，按 `updatedAt` 倒序。`limit` 默认 20、范围 1..200。时间字段为 Unix epoch 毫秒（number）；`title`/`cwd`/`createdAt` 缺失时为 `null`。
+
+```powershell
+curl.exe -s "http://127.0.0.1:4317/agents/dsh/sessions?limit=3"
+```
+
+```json
+{
+  "agent": "dsh",
+  "supported": true,
+  "sessions": [
+    {
+      "id": "session-6e5d4681-ec2b-41db-b6b3-e06fe6c931ad",
+      "title": "agent-mesh开发和运维",
+      "cwd": "C:\\Users\\tanso\\Documents\\deepseek-harness\\default-workspace",
+      "createdAt": 1798205240964,
+      "updatedAt": 1798221217424,
+      "running": false
+    }
+  ]
+}
+```
+
+- 字段：`id`（DSH sessionId，可直接用于 `/send` 的 `session`）、`title`、`cwd`、`createdAt`、`updatedAt`、`running`（额外便利字段）。
+- 独立 gateway（非 DSH 插件托管、没有 IPC）没有 DSH 宿主上下文：返回 `200 {"agent":"dsh","supported":false,"sessions":[],"note":"DSH session listing requires the DSH plugin-managed gateway (IPC)"}`。
+- IPC 失败/超时（20s）按现有错误处理返回 `500 {"error":"..."}`。
+
+### 运行中任务取消（0.3.0 新增）
+
+`POST /tasks/:id/cancel`（无需请求体；鉴权同 `/send`）。只取消 **agent-mesh 自己启动的本地 headless 子进程任务**：`hermes`、`codex`、`antigravity`（CLI）、`dsh` 的 headless CLI 回退。只按本任务登记的 child PID 终止进程树（Windows `taskkill /PID <pid> /T /F`；POSIX 杀该任务独立的进程组），**绝不按进程名 kill，不碰主 DSH/桌面进程、DSH 注入会话、其他任务**。`opencode` HTTP、`antigravity-desktop` sidecar 桥、`dsh` 的 IPC/HTTP 注入（`injectUrl`）、远端转发任务均不可取消（409），不会误杀。
+
+成功（或任务已是 `cancelled` 时重复取消）返回 `200`，body 与 `GET /tasks/:id` 同构：
+
+```json
+{
+  "id": "t_my123abc_def456",
+  "agent": "dsh",
+  "status": "cancelled",
+  "result": null,
+  "error": null,
+  "cancelReason": "user",
+  "cancelledAt": "2026-12-29T15:50:03.000Z",
+  "finishedAt": "2026-12-29T15:50:03.000Z",
+  "durationMs": 2995,
+  "cancellable": false
+}
+```
+
+（实际响应包含完整 task 字段：`id/agent/from/status/message/session/waitTurn/cwd/createdAt/startedAt/finishedAt/durationMs/result/error/remoteTaskId/cancellable/cancelledAt/cancelReason`。）
+
+- 任务终态新增 `cancelled`；取消后 `result:null`、`error:null`；`finishedAt`/`durationMs` 在取消时定格。
+- `GET /tasks/:id`、`/tasks`、`/dashboard/data` 的 task 新增：`cancellable`（boolean：当前 running 且本任务有登记的子进程）、`cancelledAt`、`cancelReason`。
+- 错误：`404 {"error":"task not found"}`；`409 {"error":"not_cancellable","taskId":"...","status":"done|error|running","message":"..."}`（已结束，或正在运行但非本地 headless 子进程任务；磁盘上遗留的 running 记录也返回 409，不会假装取消）。
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:4317/tasks/t_my123abc_def456/cancel
+```
+
+**`dsh` headless 新会话 id（0.3.0 修复）**：`dsh` 无 `session` 的 headless 任务改为 `--json` 模式，解析 NDJSON 的 `session`/`final` 事件，`result.sessionId` 现在会返回新会话 id（`meta.transport:"dsh-headless-json"`、`meta.headlessJson:true`）；若输出不是可解析 JSON 则回退旧行为（`text=stdout.trim()`、`sessionId=task.session||null`、`meta.headlessJson:false`）。
 
 ## DSH 原生工具（MCP）
 
@@ -185,6 +267,7 @@ MCP 客户端默认连接 `http://127.0.0.1:4317`；可用 `AGENT_MESH_URL`、`A
 - 跨机必须配置同一个随机 token；不要直接把 4317 暴露到公网。
 - DSH 插件注册的 `/dsh-mesh/*` 路由要求 `auth: required` 且仅 owner Peer 可调用。
 - 插件托管网关的 DSH 会话注入走父进程 IPC，不开放新的免鉴权 HTTP 入口。
+- 任务取消只终止本任务登记的 headless child 进程树，不按镜像名查杀；DSH 注入会话（含主 DSH/桌面进程）没有 child 句柄，取消会返回 409 而不会 kill 任何东西。
 - Antigravity sidecar 桥只绑 `127.0.0.1` 并要求 `bridge.json` 随机 token；不要让 bridge.json 或整份 sidecar 目录外泄。
 - `agents.json` 可能含 token / 机器地址，已被 `.gitignore` 排除。
 
@@ -201,4 +284,5 @@ MIT
 
 ## 变更记录
 
+- 2026-12-29：0.3.0 — 新增 DSH 原生会话列表（`GET /agents/dsh/sessions`，插件 IPC，只读并排除归档/空白会话）、运行中本地 headless 任务取消（`POST /tasks/:id/cancel`，只杀本任务子进程树）、`dsh` headless `--json` 返回新会话 id；新增「DSH 兼容性」矩阵（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）；`engines.dsh` 改为 `>=0.2.3 <0.5.0-0`。依据：老板 2026-12-29 升级 agent-mesh、兼容 DSH 0.4.0、补齐 DSH 会话列表与任务取消的指示；12-29 派错活复盘。
 - 2026-12-26：新增中英文双语说明：中文版 `README.md`（本文件）与英文版 `README.en.md`，顶部互相提供语言切换；命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。

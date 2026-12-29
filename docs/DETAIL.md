@@ -12,11 +12,13 @@
 - **实时看板**：`http://127.0.0.1:4317/dashboard`
 - **CLI / MCP**：`agent-mesh`、`agent-mesh-gateway`、`agent-mesh-mcp`，以及包内 `mesh.mjs` / `mesh-mcp.mjs`
 - **Antigravity 适配器（0.2.2）**：`antigravity`（`agy` CLI headless，stream-json）；`antigravity-desktop`（桌面 App 会话，通过包内 `antigravity-sidecar` 桥以用户身份 `--as-user` 发消息）
+- **DSH 原生会话列表（0.3.0）**：`GET /agents/dsh/sessions?limit=20`（仅插件托管网关；经父进程 IPC 调宿主 `sessionController.list` + `sessionQuery.readTitleSnapshots`，只读，剔除空白与已归档会话；独立网关返回 `supported:false`）
+- **运行中 headless 任务取消（0.3.0）**：`POST /tasks/:id/cancel`（只取消 agent-mesh 自己启动的本地 headless 子进程任务：`hermes` / `codex` / `antigravity` CLI / `dsh` headless；只终止本任务登记的 child 进程树，不 kill 主 DSH/桌面进程、DSH 注入会话或其他任务）
 
 ## 安装与运行
 
 - 插件市场搜索 **agent-mesh**，或 `dsh plugin add @tanson515/agent-mesh`
-- 要求 DSH `>= 0.2.3`
+- 要求 DSH `>= 0.2.3 < 0.5.0`（已适配 0.3.x；0.4.0-rc.2 已做接口/源码核对，0.4 实机验证待升级后补；验证范围见包内 README「DSH 兼容性」）
 - 加载插件后会自动启动内置 gateway；默认配置文件在 `$DSH_HOME/agent-mesh/agents.json`，首次自动生成
 - 如果配置端口已有外部 gateway 监听，插件不会重复启动，并在日志里提示停掉外部 gateway 以启用 DSH IPC 注入
 - 禁用/卸载插件时会停掉由插件启动的 gateway
@@ -45,7 +47,9 @@
 
 ## 接口
 
-- Gateway：`/health`、`/agents`、`/send`、`/tasks/:id`、`/dashboard`、`/dashboard/data`
+- Gateway：`/health`、`/agents`、`/agents/:id/sessions`（opencode / antigravity-desktop / dsh）、`/send`、`/tasks/:id`、`/tasks/:id/cancel`、`/tasks`、`/dashboard`、`/dashboard/data`
+- DSH 会话列表：`GET /agents/dsh/sessions?limit=20` → `{ agent:"dsh", supported:true, sessions:[{ id, title, cwd, createdAt, updatedAt, running }] }`（时间 ms；按 updatedAt 倒序；剔除 blank 与归档）
+- 任务取消：`POST /tasks/:id/cancel` → 200 返回同构 task（`status:"cancelled"`、`result:null`、`error:null`、`cancelReason:"user"`、`cancelledAt`、`cancellable:false`）；409 `not_cancellable`（已结束或非本地 headless 子进程任务）；404
 - DSH 插件：`POST /dsh-mesh/inject`、`GET /dsh-mesh/session-tail`（`auth: required`，仅 owner Peer）
 - DSH 注入体：`{ "sessionId": "session-…", "message": "…", "mode": "queue" | "steer", "wait": true, "timeoutMs": 300000 }`
 
@@ -54,6 +58,7 @@
 - gateway 默认只监听本机回环；非回环请求必须带 Bearer token
 - 插件托管的 gateway 通过父进程 IPC 注入 DSH 会话，不开放新的免鉴权接口
 - Antigravity sidecar 桥只监听 127.0.0.1 并校验 bridge token；它只为已启用的 Antigravity sidecar 工作
+- 任务取消只终止本任务登记的 headless child 进程树，不按进程名查杀；DSH 注入会话/桌面进程没有 child 句柄，取消返回 409 而不 kill 任何东西
 - 配置文件可能含 token/机器地址，不要提交到公开仓库
 
 ## 相关链接
@@ -61,3 +66,7 @@
 - GitHub：<https://github.com/tanson515/agent-mesh>
 - npm：<https://www.npmjs.com/package/@tanson515/agent-mesh>
 - 市场条目：`tanson515/agent-mesh`
+
+## 变更记录
+
+- 2026-12-29：0.3.0 文档更新：新增 DSH 原生会话列表（`GET /agents/dsh/sessions`）与任务取消（`POST /tasks/:id/cancel`）说明、DSH 兼容性（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）、要求 DSH 改为 `>=0.2.3 <0.5.0`、安全性补取消边界。依据：老板 2026-12-29 升级 agent-mesh/兼容 DSH 0.4.0/补齐 DSH 会话列表与任务取消的指示；12-29 误派活复盘。
