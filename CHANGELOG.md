@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-30
+
+### verified: 0.3.0 在 DSH 0.4.0-rc.2 实机验收通过（文档更新，无代码改动）
+
+- 老板 2026-12-30 01:18 重启并升级本机 DSH 到 **0.4.0-rc.2**（`workspace.json` 已由 DSH 0.4 迁到 v3）；profile agent-mesh 0.3.0 加载成功，4317 `/health` → `version:"0.3.0", ipc:true, managedBy:"dsh-plugin"`。
+- 实机验收（证据 `D:\DSH Workspace\agent-mesh-antigravity\e2e-live-20261230\验收记录.md`）：`GET /agents/dsh/sessions?limit=5` → `supported:true` 真实近期会话（含《agent-mesh开发和运维》《大总管开发和维护》等）；`limit=200` → 200 条、与 1974 条归档零交集、按 updatedAt 倒序、仅 1 条 `title:null`；真实 `/send agent=dsh` 新 headless 会话 10.8s → `VERIFY_DSH04_030_OK` + 新 `session-0b9f4bd2-94f0-4c57-845b-23c8c39822ef`（`meta.transport=dsh-headless-json`, `headlessJson:true`, events 8, finalReason completed）；同测试会话 IPC 注入续聊 6.2s → `VERIFY_DSH04_030_IPC_OK`（`meta.transport=dsh-plugin-ipc`, injected true, waited true）；取消路由 `POST /tasks/:id/cancel` 对已完成任务 409 `not_cancellable`、对不存在任务 404。生产上未 kill 运行中任务（运行中取消由 `headless-cancel.test.mjs` 的真实 fake 子进程树验证）。
+- 更新 `README.md`/`README.en.md`「DSH 兼容性」矩阵为 **0.4.0-rc.2 已验证（实机）**；0.4.0 正式版尚未发布仍需未来冒烟。npm 0.3.0 已发布 tarball 的 README/CHANGELOG 为修正前言辞（代码与仓库一致）；是否发 0.3.1 仅同步 npm 文档由老板决定，本轮不改 npm 版本。
+
 ## 2026-12-29
 
 ### feat: 0.3.0 — 兼容 DSH 0.4.x + DSH 原生会话列表 + 运行中 headless 任务取消

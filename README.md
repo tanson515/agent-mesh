@@ -131,13 +131,13 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 
 | DSH 版本 | 验证状态 | 说明 |
 |---|---|---|
-| 0.3.0-rc.5（本机运行中） | **插件/网关自动化测试已过；0.3.0 真实 4317 生效待 profile 升级** | 0.3.0 的 `npm test` 四套全过（plugin 测试拉起真实 gateway 子进程 + mock DSH ctx 验证 `/agents/dsh/sessions` 的 IPC 调用；headless-cancel 测试用 fake CLI 验证 `--json` 与取消子进程树）；本机 4317 目前仍运行 0.2.2，升级 0.3.0 后补真实 4317 实测 |
-| 0.3.x 其他版本 | 保留兼容（未逐版实跑） | `engines.dsh` 接受；所用宿主接口与 0.3.0-rc.5 同源 |
-| 0.4.0-rc.2（npm `latest`，当前 0.4.0 线最新；2026-12-29） | **接口/源码核对通过；未实机运行** | 逐条阅读官方 `docs/upgrade-guide`（v0.4.0-alpha.1/2/3、v0.4.0-rc.2），并核对 rc.2 包的类型/实现：`webServer.register`、`sessionController.prompt/state/list`、`sessionQuery.readSurface/readSession/readTitleSnapshots`、`workspaceRegistry.archivedSessionIds` 均存在且形状一致；`sessionController.list` 在 0.3/0.4 都是 `(request, signal)` |
-| 0.4.0 正式版 | 尚未发布（截至 2026-12-29） | 上线后需在 0.4.0 实机再冒烟一次 |
+| **0.4.0-rc.2（本机当前；2026-12-30 01:18 升级重启）** | **已验证（实机）** | 4317 网关 0.3.0（`ipc:true, managedBy:dsh-plugin`）；`GET /agents/dsh/sessions?limit=5` 返回 `supported:true` 真实近期会话；limit=200 校验：与 workspace v3 的 1974 条归档零交集、按 `updatedAt` 倒序；真实 `/send agent=dsh` 新 headless 会话 10.8s 返回 `VERIFY_DSH04_030_OK` + 新 `session-0b9f4bd2-…`（`meta.transport=dsh-headless-json`、`headlessJson:true`）；同测试会话 IPC 注入续聊 6.2s 成功（`meta.transport=dsh-plugin-ipc`、`injected:true`）；取消路由对已完成任务 409 `not_cancellable`、对不存在任务 404；`workspace.json` 已由 DSH 0.4 升为 v3 后接口正常 |
+| 0.3.0-rc.5（升级前本机） | 升级前实机运行过 0.2.2；0.3.0 由自动化测试覆盖 | 0.3.0 未单独在 0.3.0-rc.5 宿主实机跑（老板从 0.3.0-rc.5 直接升到 0.4.0-rc.2）；`npm test` 四套全过（plugin 测试拉起真实 gateway 子进程 + mock DSH ctx；headless-cancel 测试用 fake CLI 验证 `--json` 与取消子进程树） |
+| 0.3.x 其他版本 | 保留兼容（未逐版实跑） | `engines.dsh` 接受；所用宿主接口与 0.3/0.4 同源 |
+| 0.4.0 正式版 | 尚未发布（截至 2026-12-30） | 发布后需在 0.4.0 正式版实机再冒烟一次 |
 | `<0.2.3` 或 `>=0.5.0-0` | 不支持（engines 拒绝） | — |
 
-**0.4.0 待实机验证项**（本机仍是 0.3.0-rc.5，未装 DSH 0.4）：插件在 0.4 宿主里的加载与服务注入（含新增的 `workspaceRegistry`）、IPC 注入与 DSH 会话列表的归档过滤（0.4 工作区存储升 v3 后实跑）、`dsh` headless `--json` 真实输出与 `--session-id`/`--approval-policy` 参数实跑。静态核对未发现本插件使用 0.4 移除的 `Workspace.path/status()`、`agentLoop.create`、`ctx.timer`、`sessionSearch` 等接口；官方 0.4 升级指南没有涉及本插件所用接口的破坏项。
+**验证范围**：0.4.0-rc.2 是 2026-12-30 实机验证的版本（见上）；0.4.0 正式版尚未发布。静态核对未发现本插件使用 0.4 移除的 `Workspace.path/status()`、`agentLoop.create`、`ctx.timer`、`sessionSearch` 等接口。运行中子进程树的取消由 `headless-cancel.test.mjs` 用真实 fake 子进程（父+孙）验证；真实 4317 上只探测了 404/409，没有在生产上 kill 运行中任务。
 
 - **Node**：gateway/CLI 零第三方依赖、`engines.node: >=18` 不变；DSH 插件随 DSH 自带 Node 运行（DSH 0.4 的 npm CLI 自身声明 `node: ^24.22.3 || >=26.13.1`，本机 Node 26.14.0 满足）。
 - **0.4 数据提示**：DSH 0.4 首次启动会把 `workspace.json` / `schedule.json` 单向升到 v3，旧版无法回读；本插件只读 `archivedSessionIds`（经 `workspaceRegistry`），不写这两个存储文件；升级/回退前请按 DSH 官方指南备份。
@@ -284,5 +284,6 @@ MIT
 
 ## 变更记录
 
+- 2026-12-30：0.4.0-rc.2 实机验收通过：本机升级 DSH 到 0.4.0-rc.2 后，4317 网关 0.3.0 正常（`/health` version 0.3.0、ipc true）；`GET /agents/dsh/sessions` supported:true 真实近期会话（limit=200 与 1974 条归档零交集、按 updatedAt 倒序）；真实 `/send agent=dsh` 新 headless 会话 10.8s 返回 `VERIFY_DSH04_030_OK` + 新 sessionId（`--json` 解析）；同测试会话 IPC 注入续聊 6.2s 成功；取消路由对已完成/不存在任务分别 409/404。兼容矩阵更新为「0.4.0-rc.2 已验证（实机）」，0.4.0 正式版未发布仍待未来冒烟。依据：老板 2026-12-30「重启了，并且升级了 dsh」；`e2e-live-20261230/验收记录.md`。
 - 2026-12-29：0.3.0 — 新增 DSH 原生会话列表（`GET /agents/dsh/sessions`，插件 IPC，只读并排除归档/空白会话）、运行中本地 headless 任务取消（`POST /tasks/:id/cancel`，只杀本任务子进程树）、`dsh` headless `--json` 返回新会话 id；新增「DSH 兼容性」矩阵（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）；`engines.dsh` 改为 `>=0.2.3 <0.5.0-0`。依据：老板 2026-12-29 升级 agent-mesh、兼容 DSH 0.4.0、补齐 DSH 会话列表与任务取消的指示；12-29 派错活复盘。
 - 2026-12-26：新增中英文双语说明：中文版 `README.md`（本文件）与英文版 `README.en.md`，顶部互相提供语言切换；命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。

@@ -18,7 +18,7 @@
 ## 安装与运行
 
 - 插件市场搜索 **agent-mesh**，或 `dsh plugin add @tanson515/agent-mesh`
-- 要求 DSH `>= 0.2.3 < 0.5.0`（已适配 0.3.x；0.4.0-rc.2 已做接口/源码核对，0.4 实机验证待升级后补；验证范围见包内 README「DSH 兼容性」）
+- 要求 DSH `>= 0.2.3 < 0.5.0`（已适配 0.3.x/0.4.x；**0.4.0-rc.2 已于 2026-12-30 实机验证通过**；0.4.0 正式版尚未发布；验证范围见包内 README「DSH 兼容性」）
 - 加载插件后会自动启动内置 gateway；默认配置文件在 `$DSH_HOME/agent-mesh/agents.json`，首次自动生成
 - 如果配置端口已有外部 gateway 监听，插件不会重复启动，并在日志里提示停掉外部 gateway 以启用 DSH IPC 注入
 - 禁用/卸载插件时会停掉由插件启动的 gateway
@@ -69,4 +69,5 @@
 
 ## 变更记录
 
+- 2026-12-30：0.3.0 在 DSH 0.4.0-rc.2 实机验收通过（老板 01:18 升级重启；4317 `/health`=0.3.0/ipc true；`GET /agents/dsh/sessions` supported:true 真实会话、limit=200 与 1974 归档零交集；真实 `/send agent=dsh` headless `--json` 10.8s 返回新 sessionId；同测试会话 IPC 注入续聊 6.2s 成功；取消路由 404/409 探测正常）。据此更新「安装与运行」的 DSH 要求说明；0.4.0 正式版仍待未来冒烟。依据：`e2e-live-20261230/验收记录.md`。
 - 2026-12-29：0.3.0 文档更新：新增 DSH 原生会话列表（`GET /agents/dsh/sessions`）与任务取消（`POST /tasks/:id/cancel`）说明、DSH 兼容性（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）、要求 DSH 改为 `>=0.2.3 <0.5.0`、安全性补取消边界。依据：老板 2026-12-29 升级 agent-mesh/兼容 DSH 0.4.0/补齐 DSH 会话列表与任务取消的指示；12-29 误派活复盘。
