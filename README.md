@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-**跨 agent、跨机器的任务中转站（任务总线）**：任意 agent 或脚本可以通过同一套简单 HTTP 接口，把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex 等 agent，取回结果，并用实时看板观察全部调用。
+**跨 agent、跨机器的任务中转站（任务总线）**：任意 agent 或脚本可以通过同一套简单 HTTP 接口，把任务交给本机或另一台机器上的 DSH、opencode、Hermes、Codex、Antigravity、WorkBuddy 等 agent，取回结果，并用实时看板观察全部调用。
 
 它不只会服务 DSH。DSH 插件只是把 **网关 + DSH 会话注入** 打包在一起，让 DSH 用户装一个插件就能用；同样的网关、CLI 和 MCP 也能给其他 agent / 脚本使用。
 
@@ -16,15 +16,16 @@
 └───────────┬─────────────┘
             │  本机：直接调用             远端：转发到对方 /send，再轮询 /tasks/:id
             ▼
-   DSH / opencode / Hermes / Codex / Antigravity（CLI + 桌面）
+   DSH / opencode / Hermes / Codex / Antigravity（CLI + 桌面） / WorkBuddy（CLI + 桌面桥）
 ```
 
 - **跨机**：每台机器跑一个 gateway；`机器名/agent` 会转发到那台机器并把结果取回。
-- **跨 agent**：内置 DSH、opencode、Hermes、Codex、Antigravity（CLI：`antigravity`；桌面 App：`antigravity-desktop`）适配器；新增 agent 只需在 `agents.json` 增加配置。
+- **跨 agent**：内置 DSH、opencode、Hermes、Codex、Antigravity（CLI：`antigravity`；桌面 App：`antigravity-desktop`）、WorkBuddy（CLI：`workbuddy`；桌面桥：`workbuddy-desktop`）适配器；新增 agent 只需在 `agents.json` 增加配置。
 - **任务异步、结果落盘**：`POST /send` 返回 `taskId`，结果保存在 `data/tasks/`，重开 gateway 后仍可查最近任务。
 - **实时看板**：`http://127.0.0.1:4317/dashboard`
 - **DSH 原生会话列表（0.3.0）**：插件托管网关下 `GET /agents/dsh/sessions?limit=20` 返回近期 DSH 会话（排除已归档与空白会话）；独立网关没有 DSH 上下文时返回 `supported:false`。
 - **运行中 headless 任务取消（0.3.0）**：`POST /tasks/:id/cancel` 只取消 agent-mesh 自己启动的本地 headless 子进程任务（`hermes` / `codex` / `antigravity` CLI / `dsh` headless），只终止该任务登记的 child 进程树。
+- **WorkBuddy 接入（0.4.0）**：`workbuddy` 走 WorkBuddy 随附 CLI 的 headless `--print`（新建/续聊/取消）；`workbuddy-desktop` 按 [docs/WORKBUDDY.md](docs/WORKBUDDY.md) 的本地桥契约对接 WorkBuddy 桌面端（桥需 WorkBuddy 侧实现，5.13.2 尚无）。新增 `agent-mesh-workbuddy-login` 登录助手。
 - **零依赖**：只需要 Node 18+，没有第三方 npm 依赖。
 - **DSH 一体插件**：安装 `@tanson515/agent-mesh` 即包含网关、DSH 会话注入路由、看板、CLI 和 MCP bridge；DSH 加载插件时会自动把网关跑起来。
 
@@ -124,6 +125,24 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 - 目标会话必须 `RUN_STATE_IDLE` 才会发送；正忙或不存在直接报错（本次不发送消息，不误取别人那一轮）。回复从本地 `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl` 读回（取本轮最后一个 `PLANNER_RESPONSE`），**这是 Antigravity 自己的文件、非公开契约，升级可能变**。
 - 限制：`agentapi` 走命令行，单条消息默认最多 24000 字符（`maxMessageChars` 可调，太大会撞 Windows 32K 限制）；消息不能以 `-` 开头；需要审批的工具会停在 `RUN_STATE_RUNNING` 等人点（超时报错，没有取消接口）；不能指定 `cwd`（新桌面会话默认 `outside-of-project`、`workspaceUris: []`）。
 - sidecar 桥只监听 `127.0.0.1`，每个请求要带 `bridge.json` 里的随机 token；`bridge.json` 位于 `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json`，gateway 每次调用重读（端口/token 随 App 重启变化会自动跟上）。
+
+### WorkBuddy 接入（0.4.0 新增）
+
+**CLI 模式（`type: "workbuddy"`）**
+
+- 走 WorkBuddy 5.13.2 随附的 headless CLI（`...\resources\app.asar.unpacked\cli\bin\codebuddy`，只带 lite-wb 产物，没有 TUI/Web UI）。先给它单独登录一次：`npx -p @tanson515/agent-mesh@0.4.0 agent-mesh-workbuddy-login`（或在包目录 `node workbuddy-login.mjs`）。助手临时启动 CLI 自己的 `--serve`、打印浏览器授权链接；登录态由 CLI 保存到 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`，**与 WorkBuddy 桌面端登录态分开**，不影响桌面使用。
+- 最小配置 `{ "type": "workbuddy" }`。可选：`cwd`、`configDir`（默认 `~/.workbuddy-cli`）、`nodePath`（默认 `node`；DSH 插件下建议写 `D:/tools/node/node.exe` 这类绝对路径）、`model`、`permissionMode`（默认 `dontAsk`）、`maxTurns`（默认 20）、`allowedTools`/`disallowedTools`、`mcpConfig`（默认空：`--strict-mcp-config` + `{"mcpServers":{}}`，防止递归）；`cliEntry`/`versionsDir` 不写时自动扫描 WorkBuddy 安装目录里最新版本的 CLI。
+- 结果：`result.text` 是最终回复，`result.sessionId` 写入任务的 `session`，续聊传 `session`（CLI 用 `--resume`）；`result.meta.transport` 为 `workbuddy-cli`。CLI 的 `--output-format json` 实际输出是一个 JSON 数组（含 `message`/`reasoning`/`result` 等元素），适配器取 `type:"result"` 元素，并兼容 NDJSON/单对象。
+- 失败判定不只看 exit code：未登录时 CLI 可能 exit 0、stdout 为空、stderr 写 `Authentication required...`；空输出/认证错误、`is_error:true`、非零退出都会记为任务 `error`。
+- `POST /tasks/:id/cancel` 可用（本地 headless 子进程，复用 0.3.0 的取消机制）。CLI 会话存在 `configDir` 的 `projects/` 下，**不会出现在 WorkBuddy 桌面窗口**；`GET /agents/workbuddy/sessions` 返回 `supported:false`。
+
+**桌面模式（`type: "workbuddy-desktop"`，需 WorkBuddy 侧提供本地桥）**
+
+- WorkBuddy 5.13.2 目前**没有**官方非 UI 的桌面控制接口（daemon 的 `session:*` RPC 只在私有 stdio 上、WBIPC 管道无会话通道、插件不能注入会话、深链只能导航/预填）。桌面模式需要 WorkBuddy 侧在其 daemon 内加一个受认证的回环 HTTP 桥，协议与实现要求见 [docs/WORKBUDDY.md](docs/WORKBUDDY.md) 第三、四节。
+- agent-mesh 0.4.0 的 `workbuddy-desktop` 适配器**已按该契约实现**：读 `~/.workbuddy/bridge/endpoint.json`（`{url, token}`，只允许回环 URL + Bearer token），通过 `POST /sessions`、`POST /sessions/{id}/messages` 向桌面会话发消息并等回复、通过 `GET /sessions` 列会话（`GET /agents/workbuddy-desktop/sessions`）。WorkBuddy 侧把桥做出来后，用户在 `agents.json` 加 `{ "type": "workbuddy-desktop", "cwd": "..." }` 并重启网关即可，**无需再升级 agent-mesh**。
+- 目前 WorkBuddy 未实现桥时调用会报 `bridge endpoint file unreadable`；桌面桥任务不支持取消（`POST /tasks/:id/cancel` 返回 409 `not_cancellable`）。
+
+> 用户注册（`agents.json` 写法）、CLI 登录、给 WorkBuddy 侧的本地桥协议/实现要求与验收步骤，全部在 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
 
 ## DSH 兼容性（0.3.0）
 
@@ -260,6 +279,8 @@ MCP 客户端默认连接 `http://127.0.0.1:4317`；可用 `AGENT_MESH_URL`、`A
 | Codex | `codex exec` 后把 `~/.codex/state_5.sqlite` 中该 thread 的 source 改标为 `cli` 并刷新时间戳；Codex 桌面重开后可见 |
 | Antigravity CLI | `agy` headless 的 stream-json 会话；只存在 CLI 自己的会话存储里，不出现在桌面 App 列表 |
 | Antigravity 桌面 | sidecar 桥以用户身份 (`--as-user`) 发进桌面 App 的会话；回复读 `transcript_full.jsonl` |
+| WorkBuddy CLI | 随附 CLI 的 headless 会话，存在 `configDir`（默认 `~/.workbuddy-cli`）的 `projects/` 下；不出现在桌面窗口/索引 |
+| WorkBuddy 桌面 | 经 WorkBuddy 侧本地桥调用其 daemon 会话管理（`docs/WORKBUDDY.md`）；WorkBuddy 5.13.2 尚未提供该桥 |
 
 ## 安全
 
@@ -269,12 +290,14 @@ MCP 客户端默认连接 `http://127.0.0.1:4317`；可用 `AGENT_MESH_URL`、`A
 - 插件托管网关的 DSH 会话注入走父进程 IPC，不开放新的免鉴权 HTTP 入口。
 - 任务取消只终止本任务登记的 headless child 进程树，不按镜像名查杀；DSH 注入会话（含主 DSH/桌面进程）没有 child 句柄，取消会返回 409 而不会 kill 任何东西。
 - Antigravity sidecar 桥只绑 `127.0.0.1` 并要求 `bridge.json` 随机 token；不要让 bridge.json 或整份 sidecar 目录外泄。
+- WorkBuddy CLI 子进程只继承清理后的环境（不继承 `CODEBUDDY_*`/`WORKBUDDY_*` 桌面注入变量，包括凭证交接），使用独立配置目录与独立登录，不读写桌面端登录态；默认 `--strict-mcp-config` + 空 `mcpServers` 防递归。
+- `workbuddy-desktop` 适配器只接受回环 URL 且要求 endpoint 文件/配置里的 Bearer token；不要把 `~/.workbuddy/bridge/endpoint.json` 提交或外泄。
 - `agents.json` 可能含 token / 机器地址，已被 `.gitignore` 排除。
 
 ## 开发 / 校验
 
 ```powershell
-node --check index.js gateway.mjs mesh.mjs mesh-mcp.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs
+node --check index.js gateway.mjs mesh.mjs mesh-mcp.mjs workbuddy-login.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs
 node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'));JSON.parse(require('fs').readFileSync('locale/en.json','utf8'));JSON.parse(require('fs').readFileSync('locale/zh.json','utf8'))"
 ```
 
@@ -284,6 +307,7 @@ MIT
 
 ## 变更记录
 
+- 2027-01-02：0.4.0 — 新增 WorkBuddy 接入：`workbuddy` 适配器（随附 CLI headless `--print --output-format json`，解析 JSON 数组/NDJSON，`--resume` 续聊、取消、独立 CLI 登录、自动探测安装目录）；`workbuddy-desktop` 适配器（按本地桥契约 v1，等 WorkBuddy 侧实现桥）；新增 `agent-mesh-workbuddy-login` 登录助手与 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)；`test/workbuddy.test.mjs` 覆盖假 CLI/假桥；本机 WorkBuddy 5.13.2 真实 CLI 实测 `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`、续聊 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`；桌面桥尚未在真实 WorkBuddy 上实测（5.13.2 无桥）。依据：老板 2027-01-02 指示；WorkBuddy 两轮调研与本机实测。
 - 2026-12-30：0.4.0-rc.2 实机验收通过：本机升级 DSH 到 0.4.0-rc.2 后，4317 网关 0.3.0 正常（`/health` version 0.3.0、ipc true）；`GET /agents/dsh/sessions` supported:true 真实近期会话（limit=200 与 1974 条归档零交集、按 updatedAt 倒序）；真实 `/send agent=dsh` 新 headless 会话 10.8s 返回 `VERIFY_DSH04_030_OK` + 新 sessionId（`--json` 解析）；同测试会话 IPC 注入续聊 6.2s 成功；取消路由对已完成/不存在任务分别 409/404。兼容矩阵更新为「0.4.0-rc.2 已验证（实机）」，0.4.0 正式版未发布仍待未来冒烟。依据：老板 2026-12-30「重启了，并且升级了 dsh」；`e2e-live-20261230/验收记录.md`。
 - 2026-12-29：0.3.0 — 新增 DSH 原生会话列表（`GET /agents/dsh/sessions`，插件 IPC，只读并排除归档/空白会话）、运行中本地 headless 任务取消（`POST /tasks/:id/cancel`，只杀本任务子进程树）、`dsh` headless `--json` 返回新会话 id；新增「DSH 兼容性」矩阵（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）；`engines.dsh` 改为 `>=0.2.3 <0.5.0-0`。依据：老板 2026-12-29 升级 agent-mesh、兼容 DSH 0.4.0、补齐 DSH 会话列表与任务取消的指示；12-29 派错活复盘。
 - 2026-12-26：新增中英文双语说明：中文版 `README.md`（本文件）与英文版 `README.en.md`，顶部互相提供语言切换；命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。

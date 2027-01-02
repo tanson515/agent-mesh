@@ -5,7 +5,8 @@
  *
  * 设计要点
  * - 单文件、零依赖（Node 18+，仅用内置模块）。
- * - 每个 agent 一个适配器：opencode(HTTP) / hermes(CLI) / codex(CLI) / dsh(CLI)。
+ * - 每个 agent 一个适配器：opencode(HTTP) / hermes(CLI) / codex(CLI) / dsh(CLI/IPC) /
+ *   antigravity(CLI/desktop) / workbuddy(CLI/desktop bridge)。
  * - 本机 agent 直接执行；`remote/agent` 形式转发到另一台机器的 gateway，再轮询取回结果。
  * - 任务结果落盘 data/tasks/<id>.json，重启后仍可查最近任务。
  * - 鉴权：Bearer token；未配置 token 时只允许本机回环地址。
@@ -29,7 +30,7 @@ const TASKS_DIR = path.join(DATA_DIR, 'tasks');
 const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
 fs.mkdirSync(TASKS_DIR, { recursive: true });
 
-let VERSION = '0.3.0';
+let VERSION = '0.4.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || VERSION;
 } catch {
@@ -392,13 +393,13 @@ function killProcessTree(child) {
   t.unref?.();
 }
 
-function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, stdin, task } = {}) {
+function runProc(cmd, args, { cwd, timeoutMs = DEFAULT_TIMEOUT, env, isolateEnv = false, stdin, task } = {}) {
   return new Promise((resolve) => {
     let p;
     try {
       p = spawn(cmd, args, {
         cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
-        env: { ...process.env, ...(env || {}) },
+        env: isolateEnv ? { ...(env || {}) } : { ...process.env, ...(env || {}) },
         windowsHide: true,
         // POSIX: own process group so cancel can kill this task's whole tree.
         detached: process.platform !== 'win32',
@@ -977,6 +978,328 @@ async function dshSessions(a, limit = 20) {
   return { supported: true, sessions };
 }
 
+// ---------------------------------------------------------------- workbuddy (CLI: bundled @genie/agent-cli)
+
+function workbuddyTail(s, n = 2000) {
+  const t = String(s || '');
+  return t.length > n ? t.slice(-n) : t;
+}
+
+// Locate the CLI that ships inside WorkBuddy's installed version directories.
+// Windows install root differs per machine, so explicit agents.<name>.cliEntry
+// wins; otherwise scan known version roots and pick the newest one that has
+// resources/app.asar.unpacked/cli/bin/codebuddy.
+function resolveWorkbuddyCli(a) {
+  if (a.cliEntry) {
+    if (fs.existsSync(a.cliEntry)) return a.cliEntry;
+    throw new Error(`workbuddy: cliEntry not found: ${a.cliEntry}`);
+  }
+  const roots = [
+    a.versionsDir,
+    process.env.WORKBUDDY_VERSIONS_DIR,
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'WorkBuddy', 'versions'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'WorkBuddy', 'versions'),
+    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'WorkBuddy', 'versions'),
+    'D:/Program Files/WorkBuddy/versions',
+  ].filter(Boolean);
+  for (const root of roots) {
+    let dirs = [];
+    try {
+      dirs = fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name);
+    } catch {
+      continue;
+    }
+    dirs.sort((x, y) => y.localeCompare(x, undefined, { numeric: true, sensitivity: 'base' }));
+    for (const v of dirs) {
+      const p = path.join(root, v, 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy');
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  throw new Error('workbuddy: bundled CLI not found; set agents.<name>.cliEntry to the "cli/bin/codebuddy" path');
+}
+
+function resolveWorkbuddyNode(a) {
+  if (a.nodePath) return a.nodePath;
+  if (process.env.WORKBUDDY_NODE_PATH) return process.env.WORKBUDDY_NODE_PATH;
+  const exe = path.basename(process.execPath || '').toLowerCase();
+  if (exe === 'node' || exe === 'node.exe') return process.execPath;
+  return 'node';
+}
+
+// Strip WorkBuddy/CodeBuddy variables injected by WorkBuddy Desktop (auth fd,
+// at-rest bootstrap, host markers), then point the CLI at its own config dir.
+// The CLI keeps its own standalone login under
+// %LOCALAPPDATA%/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
+// (never point CODEBUDDY_AUTH_FILE_PATH at the desktop's auth file).
+function workbuddyChildEnv(a) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^(CODEBUDDY|WORKBUDDY)_/i.test(k)) continue;
+    env[k] = v;
+  }
+  const configDir = a.configDir || path.join(os.homedir(), '.workbuddy-cli');
+  env.WORKBUDDY_CONFIG_DIR = configDir;
+  env.CODEBUDDY_CONFIG_DIR = configDir;
+  env.CODEBUDDY_FORCE_LITE_WB_BUNDLE = '1';
+  env.CODEBUDDY_SKIP_GIT_BASH_CHECK = '1';
+  return env;
+}
+
+// The bundled CLI's --output-format json prints one JSON value: an array of
+// conversation items (message / file-history-snapshot / reasoning / ... /
+// result). Newer/older builds may emit a single object or NDJSON lines; accept
+// all three and pick the last result object.
+function parseWorkbuddyJson(stdout) {
+  const raw = String(stdout || '').trim();
+  if (!raw) return null;
+  const candidates = [];
+  const collect = (v) => {
+    if (Array.isArray(v)) candidates.push(...v);
+    else if (v && typeof v === 'object') candidates.push(v);
+  };
+  let whole;
+  let wholeOk = false;
+  try {
+    whole = JSON.parse(raw);
+    wholeOk = true;
+  } catch {
+    /* not a single JSON value; try NDJSON below */
+  }
+  if (wholeOk) {
+    collect(whole);
+  } else {
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith('{') && !s.startsWith('[')) continue;
+      try {
+        collect(JSON.parse(s));
+      } catch {
+        /* ignore non-JSON lines */
+      }
+    }
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const o = candidates[i];
+    if (!o || typeof o !== 'object') continue;
+    const isResult = o.type === 'result' || (typeof o.result === 'string' && (o.session_id || o.sessionId));
+    if (!isResult) continue;
+    const text =
+      typeof o.result === 'string'
+        ? o.result
+        : typeof o.text === 'string'
+          ? o.text
+          : typeof o.message === 'string'
+            ? o.message
+            : '';
+    return {
+      sessionId: o.session_id || o.sessionId || null,
+      text,
+      isError: o.is_error === true || o.isError === true || (typeof o.subtype === 'string' && /^error/i.test(o.subtype)),
+      subtype: o.subtype ?? null,
+      durationMs: o.duration_ms ?? null,
+      durationApiMs: o.duration_api_ms ?? null,
+      numTurns: o.num_turns ?? null,
+      totalCostUsd: o.total_cost_usd ?? null,
+      usage: o.usage ?? null,
+      permissionDenials: o.permission_denials ?? null,
+      uuid: o.uuid ?? null,
+    };
+  }
+  return null;
+}
+
+async function workbuddySend(a, task) {
+  const cli = resolveWorkbuddyCli(a);
+  const node = resolveWorkbuddyNode(a);
+  const cwd = task.cwd || a.cwd;
+  const args = [cli, '--print', '--output-format', 'json'];
+  if (task.session) args.push('--resume', String(task.session));
+  const model = task.model || a.model;
+  if (model) args.push('--model', String(model));
+  args.push('--permission-mode', String(a.permissionMode || 'dontAsk'));
+  if (a.allowedTools) args.push('--allowedTools', String(a.allowedTools));
+  if (a.disallowedTools) args.push('--disallowedTools', String(a.disallowedTools));
+  args.push('--max-turns', String(Number(a.maxTurns) > 0 ? Number(a.maxTurns) : 20));
+  if (cwd) args.push('--add-dir', cwd);
+  // Anti-recursion: the WorkBuddy child gets no mesh MCP; only mcpConfig if
+  // explicitly configured by the operator.
+  const mcp = a.mcpConfig && typeof a.mcpConfig === 'object' ? a.mcpConfig : { mcpServers: {} };
+  args.push('--strict-mcp-config', '--mcp-config', JSON.stringify(mcp));
+  const r = await runProc(node, args, {
+    cwd,
+    timeoutMs: task.timeoutMs,
+    env: workbuddyChildEnv(a),
+    isolateEnv: true,
+    stdin: task.message,
+    task,
+  });
+  const stderrTail = workbuddyTail(r.stderr, 2000);
+  if (r.code !== 0) throw new Error(`workbuddy exit ${r.code}: ${String(r.stderr || r.stdout || '').slice(-800)}`);
+  const parsed = parseWorkbuddyJson(r.stdout);
+  if (!parsed) {
+    const out = String(r.stdout || '').trim();
+    if (!out) {
+      // The bundled CLI may exit 0 with an empty stdout when not logged in.
+      if (/Authentication required|Please use \/login/i.test(r.stderr || '')) {
+        throw new Error(
+          'workbuddy not logged in: ' +
+            workbuddyTail(String(r.stderr || '').trim(), 400) +
+            ' (run agent-mesh-workbuddy-login once)',
+        );
+      }
+      throw new Error('workbuddy returned no output' + (stderrTail ? ': ' + workbuddyTail(String(r.stderr || '').trim(), 400) : ''));
+    }
+    return {
+      sessionId: task.session || null,
+      text: out,
+      meta: { transport: 'workbuddy-cli', json: false, stderr: stderrTail },
+    };
+  }
+  if (parsed.isError) throw new Error('workbuddy error: ' + String(parsed.text || parsed.subtype || 'unknown').slice(0, 800));
+  return {
+    sessionId: parsed.sessionId || task.session || null,
+    text: parsed.text,
+    meta: {
+      transport: 'workbuddy-cli',
+      json: true,
+      subtype: parsed.subtype,
+      durationMs: parsed.durationMs,
+      durationApiMs: parsed.durationApiMs,
+      numTurns: parsed.numTurns,
+      totalCostUsd: parsed.totalCostUsd,
+      usage: parsed.usage,
+      permissionDenials: parsed.permissionDenials,
+      uuid: parsed.uuid,
+      stderr: stderrTail,
+    },
+  };
+}
+
+// ---------------------------------------------------------------- workbuddy-desktop (local bridge)
+
+// WorkBuddy 5.13.2 has no public API to drive desktop sessions. It can expose
+// the bridge described in docs/WORKBUDDY.md (loopback HTTP + bearer token):
+// endpoint file ~/.workbuddy/bridge/endpoint.json = {url, token}.
+function workbuddyBridge(a) {
+  let url = a.url || a.baseUrl || '';
+  let token = a.token || '';
+  const endpointFile = a.endpointFile || path.join(os.homedir(), '.workbuddy', 'bridge', 'endpoint.json');
+  if (!url) {
+    let endpoint = null;
+    try {
+      endpoint = JSON.parse(fs.readFileSync(endpointFile, 'utf8'));
+    } catch (e) {
+      throw new Error(`workbuddy-desktop: bridge endpoint file unreadable (${endpointFile}): ${e.message}`);
+    }
+    url = endpoint?.url || endpoint?.baseUrl || '';
+    token = token || endpoint?.token || '';
+  }
+  if (!url) throw new Error('workbuddy-desktop: bridge url is not configured (set agents.<name>.url or the endpoint file)');
+  let u;
+  try {
+    u = new URL(String(url));
+  } catch {
+    throw new Error('workbuddy-desktop: invalid bridge url');
+  }
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname)) {
+    throw new Error('workbuddy-desktop: bridge url must be loopback (127.0.0.1/localhost/::1)');
+  }
+  if (!token) throw new Error('workbuddy-desktop: bridge token is missing (endpoint file or agents.<name>.token)');
+  return { url: String(url).replace(/\/+$/, ''), token, headers: { authorization: `Bearer ${token}` } };
+}
+
+function toEpochMs(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    if (/^-?\d+$/.test(v.trim())) return Number(v);
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+async function workbuddyDesktopSessions(a, limit = 20) {
+  const n = Math.min(Math.max(Number(limit) || 20, 1), 200);
+  const bridge = workbuddyBridge(a);
+  let res;
+  try {
+    res = await jfetch(`${bridge.url}/sessions?limit=${n}`, { headers: bridge.headers, timeoutMs: 15000 });
+  } catch (e) {
+    throw new Error('workbuddy-desktop: ' + String(e?.message || e));
+  }
+  const rows = Array.isArray(res) ? res : Array.isArray(res?.sessions) ? res.sessions : [];
+  return rows
+    .slice(0, n)
+    .map((s) => ({
+      id: String(s.id ?? s.sessionId ?? ''),
+      title: s.title ?? null,
+      cwd: s.cwd ?? null,
+      createdAt: toEpochMs(s.createdAt),
+      updatedAt: toEpochMs(s.updatedAt),
+      running: Boolean(s.running),
+    }))
+    .filter((s) => s.id);
+}
+
+async function workbuddyDesktopSend(a, task) {
+  const bridge = workbuddyBridge(a);
+  let sessionId = task.session ? String(task.session) : null;
+  if (!sessionId) {
+    const body = {};
+    const cwd = task.cwd || a.cwd;
+    if (cwd) body.cwd = cwd;
+    if (task.model || a.model) body.model = task.model || a.model;
+    if (a.mode) body.mode = a.mode;
+    let created;
+    try {
+      created = await jfetch(`${bridge.url}/sessions`, { method: 'POST', headers: bridge.headers, timeoutMs: 30000, body });
+    } catch (e) {
+      throw new Error('workbuddy-desktop: ' + String(e?.message || e));
+    }
+    sessionId = created?.sessionId || created?.id || created?.data?.sessionId || created?.data?.id || null;
+    if (!sessionId) throw new Error('workbuddy-desktop: bridge /sessions returned no sessionId');
+    sessionId = String(sessionId);
+  }
+  const timeoutMs = Math.max(1000, Number(task.timeoutMs) || DEFAULT_TIMEOUT);
+  let res;
+  try {
+    res = await jfetch(`${bridge.url}/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: 'POST',
+      headers: bridge.headers,
+      timeoutMs: timeoutMs + 15000,
+      body: { text: String(task.message), wait: true, timeoutMs },
+    });
+  } catch (e) {
+    throw new Error('workbuddy-desktop: ' + String(e?.message || e));
+  }
+  if (res && res.error) throw new Error('workbuddy-desktop: ' + String(res.error).slice(0, 800));
+  const status = res && res.status ? String(res.status) : null;
+  if (status && ['error', 'failed', 'cancelled', 'canceled'].includes(status.toLowerCase())) {
+    throw new Error('workbuddy-desktop: ' + String(res?.text || res?.error || status).slice(0, 800));
+  }
+  let text;
+  if (typeof res === 'string') text = res;
+  else if (res && typeof res.text === 'string') text = res.text;
+  else if (res && typeof res.result === 'string') text = res.result;
+  else if (res && res.result && typeof res.result.text === 'string') text = res.result.text;
+  else if (res && typeof res.content?.markdown === 'string') text = res.content.markdown;
+  else if (res && typeof res.message === 'string') text = res.message;
+  if (typeof text !== 'string') throw new Error('workbuddy-desktop: bridge returned no text');
+  return {
+    sessionId: String(res?.sessionId || res?.session_id || sessionId),
+    text,
+    meta: {
+      ...(res && typeof res.meta === 'object' && res.meta ? res.meta : {}),
+      transport: 'workbuddy-desktop-bridge',
+      bridgeStatus: status,
+    },
+  };
+}
+
 // ---------------------------------------------------------------- antigravity (CLI: agy headless)
 
 function antigravityTail(s, n = 800) {
@@ -1374,6 +1697,8 @@ const ADAPTERS = {
   dsh: dshSend,
   antigravity: antigravitySend,
   'antigravity-desktop': antigravityDesktopSend,
+  workbuddy: workbuddySend,
+  'workbuddy-desktop': workbuddyDesktopSend,
 };
 
 // ---------------------------------------------------------------- dispatch
@@ -1582,6 +1907,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (a.type === 'antigravity-desktop') {
         return sendJson(res, 200, { agent: id, supported: true, sessions: await antigravityDesktopSessions(a, limit) });
+      }
+      if (a.type === 'workbuddy-desktop') {
+        return sendJson(res, 200, { agent: id, supported: true, sessions: await workbuddyDesktopSessions(a, limit) });
       }
       return sendJson(res, 200, { agent: id, supported: false, sessions: [], note: `session listing not implemented for ${a.type}` });
     }

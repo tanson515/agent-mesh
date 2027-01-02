@@ -1,7 +1,7 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.3.0",
-  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
+  "version": "0.4.0",
+  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop), WorkBuddy (CLI or local desktop bridge) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
   "license": "MIT",
   "author": "tanson515",
@@ -17,7 +17,8 @@
     "agent-mesh": "mesh.mjs",
     "agent-mesh-gateway": "gateway.mjs",
     "agent-mesh-mcp": "mesh-mcp.mjs",
-    "agent-mesh-antigravity-sidecar": "antigravity-sidecar/install.mjs"
+    "agent-mesh-antigravity-sidecar": "antigravity-sidecar/install.mjs",
+    "agent-mesh-workbuddy-login": "workbuddy-login.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -41,7 +42,8 @@
     "CHANGELOG.md",
     "agents.example.json",
     "start-mesh.ps1",
-    "antigravity-sidecar"
+    "antigravity-sidecar",
+    "workbuddy-login.mjs"
   ],
   "engines": {
     "node": ">=18",
@@ -49,8 +51,8 @@
   },
   "scripts": {
     "start": "node gateway.mjs",
-    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
-    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs && node test/headless-cancel.test.mjs",
+    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check workbuddy-login.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
+    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs && node test/headless-cancel.test.mjs && node test/workbuddy.test.mjs",
     "sidecar:install": "node antigravity-sidecar/install.mjs",
     "sidecar:uninstall": "node antigravity-sidecar/install.mjs --uninstall"
   },
@@ -68,6 +70,7 @@
     "codex",
     "antigravity",
     "agy",
+    "workbuddy",
     "task-queue"
   ],
   "dsh": {

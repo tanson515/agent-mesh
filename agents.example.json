@@ -34,6 +34,16 @@
     },
     "antigravity-desktop": {
       "type": "antigravity-desktop"
+    },
+    "workbuddy": {
+      "type": "workbuddy",
+      "cwd": "/path/to/workbuddy-workspace",
+      "permissionMode": "dontAsk",
+      "maxTurns": 20
+    },
+    "workbuddy-desktop": {
+      "type": "workbuddy-desktop",
+      "cwd": "/path/to/workbuddy-workspace"
     }
   },
   "remotes": {}

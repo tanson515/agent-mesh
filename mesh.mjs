@@ -8,6 +8,8 @@
  *   node mesh.mjs send opencode "帮我看下项目状态"
  *   node mesh.mjs send antigravity "让 CLI 查一下项目状态"
  *   node mesh.mjs send antigravity-desktop "接着桌面会话继续做"
+ *   node mesh.mjs send workbuddy "用 WorkBuddy CLI 跑个任务"
+ *   node mesh.mjs send workbuddy-desktop "发到 WorkBuddy 桌面会话"
  *   node mesh.mjs send d70/opencode "在 D70 上跑一下测试" --session ses_xxx
  *   node mesh.mjs wait t_xxx            # 等任务结束并打印结果
  *   node mesh.mjs tasks [--limit 20] [--agent opencode]
