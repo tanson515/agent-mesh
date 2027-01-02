@@ -322,6 +322,60 @@ try {
     await waitFor(() => !isAlive(extPid), { timeout: 8000, label: 'external bridge killed by test cleanup' })
   }
 
+  // ---- 2b. external bridge exits later -> gateway takes over with the bundled bridge
+  {
+    const endpointFile = path.join(root, 'ep2b', 'endpoint.json')
+    const beforeRecords = readLines(recordsFile).length
+    const beforePids = readLines(pidFile).length
+    const ext = spawn(process.execPath, [fakeBridge, '--port', '0', '--endpoint-file', endpointFile], {
+      env: childEnv,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    cleanups.push(() => {
+      try {
+        ext.kill()
+      } catch {
+        /* ignore */
+      }
+    })
+    await waitFor(() => fs.existsSync(endpointFile), { label: 'external bridge 2b endpoint' })
+    await waitFor(() => readLines(pidFile).length === beforePids + 1, { label: 'external bridge 2b record' })
+    const extPid = readLines(pidFile).pop().pid
+    const oldUrl = JSON.parse(fs.readFileSync(endpointFile, 'utf8')).url
+    const configPath = writeConfig('takeover', {
+      machine: 'test-box',
+      host: '127.0.0.1',
+      port: 0,
+      token: '',
+      defaultTimeoutMs: 8000,
+      workbuddyBridge: { script: fakeBridge },
+      agents: { 'workbuddy-desktop': { type: 'workbuddy-desktop', endpointFile, cwd: fakeCwd } },
+      remotes: {},
+    })
+    const gw = await startGateway(configPath, path.join(root, 'data-takeover'))
+    await waitFor(() => gw.getLog().includes('reusing existing WorkBuddy desktop bridge'), { timeout: 8000, label: 'takeover reuse log' })
+    assert.equal(readLines(recordsFile).length, beforeRecords + 1, 'reused external bridge, nothing spawned yet')
+    ext.kill()
+    await waitFor(() => !isAlive(extPid), { timeout: 8000, label: 'external bridge 2b stopped' })
+    await waitFor(() => gw.getLog().includes('starting bundled WorkBuddy desktop bridge'), { timeout: 10000, label: 'takeover spawn log' })
+    await waitFor(() => gw.getLog().includes('bundled WorkBuddy desktop bridge ready'), { timeout: 10000, label: 'takeover ready log' })
+    await waitFor(() => readLines(pidFile).length === beforePids + 2, { timeout: 8000, label: 'bundled bridge 2b spawned' })
+    const bundledPid = readLines(pidFile).pop().pid
+    assert.notEqual(bundledPid, extPid)
+    const newEp = JSON.parse(fs.readFileSync(endpointFile, 'utf8'))
+    assert.notEqual(newEp.url, oldUrl, 'endpoint now points at the bundled bridge')
+    const listed = await listSessions(gw.base)
+    assert.equal(listed.status, 200, JSON.stringify(listed.body))
+    assert.equal(listed.body.sessions[0].id, 'auto-sess-1')
+    const task = await sendAndWait(gw.base, 'hello takeover bridge')
+    assert.equal(task.status, 'done', JSON.stringify(task) + '\n' + gw.getLog().slice(-2000))
+    assert.equal(task.result?.text, 'AUTO_BRIDGE_REPLY_OK')
+    await stopGateway(gw)
+    await waitFor(() => !isAlive(bundledPid), { timeout: 8000, label: 'takeover bundled bridge stopped' })
+    await waitFor(() => !fs.existsSync(endpointFile), { timeout: 5000, label: 'takeover endpoint removed' })
+  }
+
   // ---- 3. opt-out switches: node bridgeAutoStart:false and top-level autoStart:false
   {
     const before = readLines(recordsFile).length

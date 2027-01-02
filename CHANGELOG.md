@@ -2,6 +2,12 @@
 
 ## 2027-01-02
 
+### fix: 0.5.0 修订 — 复用外部桥后切换自起内置桥时重置状态（healthOk/reusing）+ 接管回归测试
+
+- 现象：网关启动时若复用已有外部桥（`reusing existing WorkBuddy desktop bridge`），之后该外部桥退出、网关自动启动包内桥时，监督器里残留的 `healthOk=true` 使就绪探测被跳过——桥实际上已启动并可用（真实 4317 实测列会话/新建/续聊全过），但日志不打印 `bundled WorkBuddy desktop bridge ready at ...`、`token` 未记录、90 秒未就绪重启检测也失效。
+- 修复（`gateway.mjs` `spawnWorkbuddyBridge`）：spawn 内置桥时重置 `st.healthOk = false; st.reusing = false;`（同时保留 token 清空），切换后正常探测就绪、记录 endpoint token、打印 ready 日志并恢复 90s 超时重启检测。
+- 测试（`test/workbuddy-bridge-auto.test.mjs` 新增场景 2b）：外部假桥健康被复用 → 杀掉外部桥 → 断言网关日志出现 `starting bundled WorkBuddy desktop bridge` 与 `bundled WorkBuddy desktop bridge ready`、endpoint 切到新桥端口、经 `workbuddy-desktop` 适配器列会话/发消息成功、网关退出后内置桥退出且 endpoint 删除。`npm run check`、`npm test` 六套全过。
+- 说明：npm 已发布的 0.5.0 包内 `gateway.mjs` 是修复前版本（主功能正常，仅切换后的日志/状态记录缺陷）；本修复提交在 GitHub main，是否发 0.5.1 由老板定。
 ### docs: README 写清 WorkBuddy 封闭现状、升级风险与失效后的排查/修改指南（0.5.0）
 
 - README.md / README.en.md 的「WorkBuddy 接入」新增「WorkBuddy 太封闭了：现在用的是什么、升级会怎样、坏了怎么改」：说明桌面桥借用的 WorkBuddy 内部链路（常驻 `edge-sync` + 官方 `channel-sdk` 只读内存加载、WBIPC `wb.request` → `/edge-cloud/credentials` 凭证、`executor:{deviceId}` 远程指令、`uid`/`device-id`、回环 HTTP v1），列出 WorkBuddy 升级可能导致的失效点（扩展路径/导出、SDK/凭证流程、远程指令名/参数/返回结构、WBIPC 握手、身份字段与登录/远程控制策略）与表现（网关日志 `not available` 退避重试，不影响网关与其它 agent），并给出 8 步排查/修改指南（含 `workbuddy-bridge.mjs` 对应函数、只读查看新版安装文件、`npm test` 与临时端口网关验收、发版同步要求，以及官方移除通道时的外部桥替代方案）。

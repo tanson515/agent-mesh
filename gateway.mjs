@@ -1439,6 +1439,8 @@ function spawnWorkbuddyBridge(st) {
   if (t.cwd) args.push('--cwd', t.cwd);
   if (t.versionsDir) args.push('--versions-dir', t.versionsDir);
   st.starting = true;
+  st.healthOk = false;
+  st.reusing = false;
   st.spawnAt = Date.now();
   st.token = null;
   let child;
