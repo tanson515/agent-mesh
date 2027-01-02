@@ -278,8 +278,25 @@ node mesh.mjs sessions workbuddy-desktop   # 期望 supported:true，列表包�
 - 自动化：`test/workbuddy.test.mjs` 用假 CLI + 假本地桥覆盖 JSON 数组/NDJSON/纯文本回退、续聊、模型/参数、继承环境变量清理、未登录空 stdout、is_error、非零退出、CLI 子进程取消、桌面桥新建/续聊/错误/会话列表/不可取消/缺 endpoint 文件等场景；`npm test` 五套全部通过。
 - 2027-01-02 19:40：`workbuddy-desktop` 已对 WorkBuddy 侧提供的 `workbuddy-desktop-bridge` 实机验收通过——4317 `/agents/workbuddy-desktop/sessions?limit=10` → `supported:true`、7 条真实桌面会话（含《接入共享记忆与 agent-mesh 总线》《回复 ADAPTER_NEW_OK》等）；新任务返回 `VERIFY_WB_DESKTOP_REAL_OK`（session `3c2e8e37-b564-4919-81ab-75b9da21527c`），续聊返回 `VERIFY_WB_DESKTOP_REAL_RESUME_OK`（同 session；`meta.transport=workbuddy-desktop-bridge`）；`workbuddy` CLI 适配器仍可用（`VERIFY_WB_FINAL_OK`）。
 
+## 五、WorkBuddy 升级后的适用性（维护者速查）
+
+README 的「WorkBuddy 太封闭了：现在用的是什么、升级会怎样、坏了怎么改」有面向用户的完整说明，这里给维护者一份对照表：
+
+| 层 | 用到的 WorkBuddy 内部机制 | 变了会怎样 / 改哪里 |
+|---|---|---|
+| 扩展定位 | `<versions>/<ver>/resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs` | 找不到 → `findEdgeSyncEntry()` 候选路径，或 `workbuddyBridge.versionsDir` / `WORKBUDDY_VERSIONS_DIR` |
+| SDK 加载 | 内存读源码追加 `module.exports.__chsdk = { init_lib, lib_exports }` 后 `_compile`；`SDK_VERSION`；`handshake(...)`；`request()` | 导出/签名变了 → `loadOfficialChannelSdk()`、`ensureSdk()`、`fetchCreds()`、`remoteCall()` |
+| 凭证 | WBIPC `~/.workbuddy/wbipc/endpoint.json`（endpoint+ticket，HMAC 握手）→ `wb.request`/`http.fetch` → `POST /edge-cloud/credentials`（`connectToken`） | 握手/管道/字段变化 → `WbipcClient`、`gatewayFetch()`、`fetchCreds()` |
+| 身份 | `~/.workbuddy/auth/workbuddy-desktop.info` 的 `account.uid`、`~/.workbuddy/device-id` | 字段/位置变化 → `readDesktopIdentity()`；登录/设备/远程控制策略变化 → 在 WorkBuddy 重新登录或启用远程控制 |
+| 远程指令 | `executor:{deviceId}` 频道：`session.create`、`prompt.submit`、`wb:conversations:list/get/requestEntries/cancelByUser/getPendingInfo` | 方法/参数/返回结构变化 → `api.listSessions()`、`createSession()`、`sendMessage()`、`getConversation()`、`getHistory()` 的调用与字段解析 |
+| 对外契约 | 回环 HTTP v1（本文件第三节） | 对 agent-mesh 适配器不变；若官方提供自己的本地接口，需要另做适配或改外部桥 |
+
+升级后失效时的排查顺序：看网关日志（`WorkBuddy desktop bridge not available (...)` 上一行 / `[workbuddy-bridge]`）→ 手动 `node workbuddy-bridge.mjs --port 0 --endpoint-file <临时文件> --cwd ...` 看停在哪步 → 逐层对照上表修改 → `npm run check && npm test` → 临时端口网关（不要占 4317）真实发一条「只回复 OK」→ 提交、发版并同步 npm / GitHub Release / 商城 en、zh 条目。不要用 UI 自动化或改数据库/JSONL 冒充桌面会话。
+
+> 只在 WorkBuddy 5.13.2 上实测过；小版本通常无感（每次启动扫描最新版本、动态加载当前版本的 SDK），但内部路径/协议/DTO 任一变化都可能让桥失效。
 ## 变更记录
 
+- 2027-01-02 20:25：新增「五、WorkBuddy 升级后的适用性（维护者速查）」：内部机制层对照表（扩展定位/SDK 加载/凭证/身份/远程指令/对外契约）与升级后排查顺序；同步 README 中英新增「现在用的是什么、升级会怎样、坏了怎么改」详细小节、CHANGELOG 与 Release 说明。依据：老板 2027-01-02 指示「readme文件要写清楚…」。
 - 2027-01-02 20:00（0.5.0）：把 WorkBuddy 桌面桥纳入 agent-mesh（`workbuddy-bridge.mjs`，bin `agent-mesh-workbuddy-bridge`），网关配置了 `workbuddy-desktop` 时自动起桥、复用健康外部桥、退出/重载清理（含父进程 watchdog）、失败退避重试；新增 `bridgeAutoStart`/`workbuddyBridge.autoStart` 开关与 `nodePath`/`versionsDir` 配置；更新安装/配置/协议/排错与验证记录。依据：老板 2027-01-02 指示「要」（把桥集成到 agent-mesh，随服务一起启动）；本机 4399 临时网关实测与六套测试。
 - 2027-01-02 19:40：WorkBuddy 侧提供 `workbuddy-desktop-bridge`（使用 WorkBuddy 内置 `edge-sync` 端云远程控制通道 + `channel-sdk`，经 WBIPC `wb.request` 取凭证；非公开 OpenAPI）后，`workbuddy-desktop` 对真实桌面会话（桌面窗口可见）实测通过；更新本文件状态、表格与第四节验证记录。依据：WorkBuddy `workbuddy-desktop-official-channel-report.md` 与本机实测。
 - 2027-01-02：新建本文档（agent-mesh 0.4.0）。记录 WorkBuddy 适配器的用户安装/登录/注册步骤、CLI 适配器配置与行为边界、`workbuddy-desktop` 本地桥协议 v1 及给 WorkBuddy 侧的实现要求、已完成的实机/自动化验证。依据：老板 2027-01-02 指示「把 agent-mesh 这边的做了，并且把 workbuddy 那边怎么做写进 agent-mesh 的说明里面」；WorkBuddy 两轮调研报告（`D:\workbuddy workspace\workbuddy-external-control-research.md`、`workbuddy-desktop-non-ui-research.md`）与本机实测。

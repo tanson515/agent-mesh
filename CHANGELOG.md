@@ -2,6 +2,11 @@
 
 ## 2027-01-02
 
+### docs: README 写清 WorkBuddy 封闭现状、升级风险与失效后的排查/修改指南（0.5.0）
+
+- README.md / README.en.md 的「WorkBuddy 接入」新增「WorkBuddy 太封闭了：现在用的是什么、升级会怎样、坏了怎么改」：说明桌面桥借用的 WorkBuddy 内部链路（常驻 `edge-sync` + 官方 `channel-sdk` 只读内存加载、WBIPC `wb.request` → `/edge-cloud/credentials` 凭证、`executor:{deviceId}` 远程指令、`uid`/`device-id`、回环 HTTP v1），列出 WorkBuddy 升级可能导致的失效点（扩展路径/导出、SDK/凭证流程、远程指令名/参数/返回结构、WBIPC 握手、身份字段与登录/远程控制策略）与表现（网关日志 `not available` 退避重试，不影响网关与其它 agent），并给出 8 步排查/修改指南（含 `workbuddy-bridge.mjs` 对应函数、只读查看新版安装文件、`npm test` 与临时端口网关验收、发版同步要求，以及官方移除通道时的外部桥替代方案）。
+- docs/WORKBUDDY.md 新增第五节「WorkBuddy 升级后的适用性（维护者速查）」；README 中英变更记录、CHANGELOG、release-notes-v0.5.0.md 同步；WorkBuddy 5.13.2 是唯一实测版本。
+- 依据：老板 2027-01-02 指示「readme文件要写清楚，因为workbuddy太封闭了，现在用的什么，如果版本更新可能会如何？如果版本更新后不能使用应该怎么改」。
 ### feat: 0.5.0 — 内置 WorkBuddy 桌面桥并随网关自动启停
 
 - **桥纳入包内**：WorkBuddy 真桌面会话桥从 WorkBuddy 侧目录迁入 agent-mesh（`workbuddy-bridge.mjs`，bin `agent-mesh-workbuddy-bridge`，`package.json` files/exports/check 已包含）。仍是契约 v1：经 WorkBuddy 内置 `edge-sync` 常驻扩展 + 官方 `channel-sdk`（经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 真实会话；只监听 `127.0.0.1` 随机端口 + 随机 Bearer token，写 `~/.workbuddy/bridge/endpoint.json`（0600）。新增 `--versions-dir`、`--parent-pid`（父进程消失时桥自清理），默认 `--cwd` 改为用户主目录（由网关显式传节点 `cwd`）。
