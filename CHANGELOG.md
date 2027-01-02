@@ -2,13 +2,14 @@
 
 ## 2027-01-02
 
-### docs: 明确不支持 WorkBuddy（撤回 0.4.0 的 WorkBuddy 支持声明）
+### verified: WorkBuddy 桌面真桥已可用并实测通过（workbuddy-desktop-bridge，官方端云远程控制通道）
 
-- WorkBuddy 5.13.2 桌面端没有面向外部程序的本地控制接口：会话服务只在主进程↔daemon 的私有 stdio；WBIPC 无会话通道；第三方扩展不能声明开机常驻；Electron app.asar 完整性校验阻止修改注入。官方未提供本地桥，WorkBuddy 侧实测确认第三方无法实现真正的桌面会话桥，并已停用删除其临时 CLI 桥与独立网关。
-- 因此 agent-mesh **不支持 WorkBuddy**：README 中英文移除 WorkBuddy 适配器介绍与配置/安全/会话可见性说明，改为「WorkBuddy：不支持」声明（保留吐槽）；docs/DETAIL、docs/WORKBUDDY、agents.example.json、locale/zh.json、locale/en.json、mesh-mcp.mjs 描述、mesh.mjs 示例、package.json 描述/关键词同步清理。0.4.0 已发布代码中的 workbuddy/workbuddy-desktop 适配器与 workbuddy-login.mjs 不再作为受支持功能对外宣称（保留在历史版本中，不影响其它 agent）。
-- 依据：老板 2027-01-02「明确不支持workbuddy」指示；WorkBuddy `workbuddy-desktop-true-bridge-report.md`。
+- WorkBuddy 侧提供 `workbuddy-desktop-bridge`：利用 WorkBuddy 内置 `edge-sync` 常驻扩展 + 官方 `channel-sdk` 端云远程指令通道（经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 的真实会话管理（非 CLI、非 UI 自动化、不写 `workbuddy.db`/JSONL、不改 `app.asar`），对外实现 `docs/WORKBUDDY.md` 的本地桥契约 v1（`~/.workbuddy/bridge/endpoint.json`）。
+- 本机 4317 实测（2027-01-02 19:40）：`workbuddy-desktop` 列出 7 条真实桌面会话；新建任务返回 `VERIFY_WB_DESKTOP_REAL_OK`（session `3c2e8e37-b564-4919-81ab-75b9da21527c`）；同 session 续聊返回 `VERIFY_WB_DESKTOP_REAL_RESUME_OK`（`meta.transport=workbuddy-desktop-bridge`）。`workbuddy` CLI 适配器仍可用（`VERIFY_WB_FINAL_OK`）。
+- 此前「WorkBuddy 不支持」的临时结论/文档（提交 78d2800）已撤回；README/README.en/docs 恢复为支持 WorkBuddy 并写明桌面桥需由 WorkBuddy 侧运行（桥依赖 WorkBuddy 内置远程控制通道，非公开 OpenAPI，大版本升级可能需跟进）。
+- 证据：`spike-workbuddy-20270102/live-official-desktop-new.json`、`live-official-desktop-resume.json`；`npm run check`、`npm test` 五套全过。
 
-### feat: 0.4.0 — WorkBuddy 接入（CLI headless + 桌面桥契约 + 登录助手）（已撤回：不支持 WorkBuddy，见上方条目）
+### feat: 0.4.0 — WorkBuddy 接入（CLI headless + 桌面桥契约 + 登录助手）
 
 - **`workbuddy` 适配器（CLI）**：调用 WorkBuddy 5.13.2 随附 CLI（`@genie/agent-cli@2.185.0`，只带 lite-wb bundle）的 `--print --output-format json`，stdin 传任务文本。真实输出是 **JSON 数组**（`message`/`file-history-snapshot`/`reasoning`/`result` 等元素），取 `type:"result"` 元素的 `result`、`session_id`、`subtype`、`usage` 等；同时兼容 NDJSON 行/单对象与纯文本回退。续聊用 `--resume <session>`。失败判定：非零退出、`is_error:true`、空 stdout（未登录时 CLI 可能 exit 0 且 stderr 写 `Authentication required`）都记为任务 `error`。`POST /tasks/:id/cancel` 复用 0.3.0 取消机制（本地 headless 子进程）。
 - 配置：`cwd`、`cliEntry`/`versionsDir`（默认自动扫描 Windows 常见 WorkBuddy 安装目录取最新版本）、`nodePath`（默认 `node`/当前 node）、`configDir`（默认 `~/.workbuddy-cli`）、`model`、`permissionMode`（默认 `dontAsk`）、`maxTurns`（默认 20）、`allowedTools`/`disallowedTools`、`mcpConfig`（默认 `{mcpServers:{}}` + `--strict-mcp-config` 防递归）。子进程环境剔除所有继承的 `CODEBUDDY_*`/`WORKBUDDY_*` 变量（含桌面端凭证交接变量），不复用桌面登录态。CLI 会话在 `configDir` 的 `projects/` 下，不出现在 WorkBuddy 桌面窗口；`GET /agents/workbuddy/sessions` 返回 `supported:false`。

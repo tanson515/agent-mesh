@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-**A cross-agent, cross-machine task bus**: any agent or script can use one simple HTTP API to hand a task to DSH, opencode, Hermes, Codex, Antigravity or other agents on this machine or another one, retrieve the result, and watch every call on a live dashboard.
+**A cross-agent, cross-machine task bus**: any agent or script can use one simple HTTP API to hand a task to DSH, opencode, Hermes, Codex, Antigravity, WorkBuddy or other agents on this machine or another one, retrieve the result, and watch every call on a live dashboard.
 
 It is not only for DSH. The DSH plugin just bundles the **gateway + DSH session injection** so that DSH users get everything from a single plugin; the same gateway, CLI and MCP server also work for other agents and scripts.
 
@@ -16,16 +16,16 @@ Caller (any agent / script / CLI)
 └───────────┬─────────────┘
             │  local: call the adapter directly      remote: forward to peer /send, then poll /tasks/:id
             ▼
-   DSH / opencode / Hermes / Codex / Antigravity (CLI + desktop)
+   DSH / opencode / Hermes / Codex / Antigravity (CLI + desktop) / WorkBuddy (CLI + desktop bridge)
 ```
 
 - **Cross-machine**: run one gateway per machine; `machine/agent` is forwarded to that machine and the result is brought back.
-- **Cross-agent**: built-in adapters for DSH, opencode, Hermes, Codex, Antigravity (`antigravity` for the CLI; `antigravity-desktop` for the desktop app); adding an agent only takes a new entry in `agents.json`.
+- **Cross-agent**: built-in adapters for DSH, opencode, Hermes, Codex, Antigravity (`antigravity` for the CLI; `antigravity-desktop` for the desktop app) and WorkBuddy (`workbuddy` for the CLI; `workbuddy-desktop` for the desktop bridge); adding an agent only takes a new entry in `agents.json`.
 - **Asynchronous tasks with persisted results**: `POST /send` returns a `taskId`; results are stored in `data/tasks/` and recent tasks remain available after a gateway restart.
 - **Live dashboard**: `http://127.0.0.1:4317/dashboard`
 - **Native DSH session listing (0.3.0)**: under the DSH plugin-managed gateway, `GET /agents/dsh/sessions?limit=20` returns recent DSH sessions (excluding archived and blank sessions); a standalone gateway has no DSH context and returns `supported:false`.
 - **Cancel a running headless task (0.3.0)**: `POST /tasks/:id/cancel` only cancels local headless child-process tasks started by agent-mesh itself (`hermes` / `codex` / `antigravity` CLI / `dsh` headless), and terminates only the child process tree registered to that task.
-- **WorkBuddy is not supported**: WorkBuddy 5.13.2 Desktop exposes no local control API for external programs (session service over private stdio only, third-party extensions cannot start resident, installation files are integrity-checked); agent-mesh does not support WorkBuddy. See [docs/WORKBUDDY.md](docs/WORKBUDDY.md).
+- **WorkBuddy integration (0.4.0)**: `workbuddy` drives WorkBuddy's bundled CLI headlessly (`--print`, new sessions/resume/cancel); `workbuddy-desktop` speaks the local desktop bridge contract in [docs/WORKBUDDY.md](docs/WORKBUDDY.md). A working bridge now exists on the WorkBuddy side — `workbuddy-desktop-bridge` (built over WorkBuddy's internal edge-sync remote-control channel; the bridge process must be running; verified live for listing, new desktop sessions and resume). Adds the `agent-mesh-workbuddy-login` helper.
 - **Zero dependencies**: only Node 18+ is required; no third-party npm packages.
 - **All-in-one DSH plugin**: installing `@tanson515/agent-mesh` ships the gateway, DSH session-injection routes, dashboard, CLI and MCP bridge; DSH starts the gateway automatically when the plugin loads.
 
@@ -126,15 +126,24 @@ The DSH plugin reads `$DSH_HOME/agent-mesh/agents.json` by default (override wit
 - Limits: `agentapi` takes the message on the command line, so a message is capped at 24000 characters by default (`maxMessageChars` is adjustable, but too large runs into the Windows 32K limit); messages cannot start with `-`; a tool that needs approval leaves the conversation in `RUN_STATE_RUNNING` until someone clicks approve (the task times out with an error; there is no cancel API); `cwd` cannot be set (new desktop conversations default to `outside-of-project`, `workspaceUris: []`).
 - The sidecar bridge listens on `127.0.0.1` only, and every request must carry the random token from `bridge.json`. `bridge.json` lives at `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json`; the gateway re-reads it on every call, so new ports/tokens after an App restart are picked up automatically.
 
-### WorkBuddy: not supported
+### WorkBuddy integration (new in 0.4.0)
 
-**agent-mesh does not support WorkBuddy** (as of 2027-01-02, WorkBuddy 5.13.2).
+> A small rant: WorkBuddy is really too closed — its desktop app still doesn't expose a proper public local control API; we had to build a bridge over its built-in edge-sync remote-control channel (edge-sync + channel-sdk) just to hook up real desktop sessions. It wasn't easy.
 
-- WorkBuddy Desktop exposes no local control interface for external programs: its desktop session service only exists on the private stdio channel between the WorkBuddy main process and its daemon; WBIPC named pipes have no session channel; third-party extensions cannot declare startup-resident activation (`resident:true` / `onStartup`); and Electron's `app.asar` integrity validation blocks patching the installation files.
-- As a result, agent-mesh cannot list, create or continue real WorkBuddy desktop sessions, and tasks cannot appear in the WorkBuddy desktop window. 0.4.0 added `workbuddy` / `workbuddy-desktop` adapters and a login helper against a "local bridge contract", but WorkBuddy-side testing confirmed its temporary CLI bridge was not real desktop-session control; the support claim has been withdrawn and these are no longer supported features.
-- If WorkBuddy officially exposes an authenticated local bridge inside its daemon in the future, agent-mesh will re-evaluate support.
+**CLI mode (`type: "workbuddy"`)**
 
-> A small rant: WorkBuddy is really too closed — its desktop app exposes no decent local control API and the vendor offers no local bridge, so there is simply no way to support it.
+- Uses the headless CLI bundled with WorkBuddy 5.13.2 (`...\resources\app.asar.unpacked\cli\bin\codebuddy`; lite-wb bundle only, no TUI or built Web UI). Log it in once on its own: `npx -p @tanson515/agent-mesh@0.4.0 agent-mesh-workbuddy-login` (or `node workbuddy-login.mjs` in the package directory). It temporarily starts the CLI's own `--serve` service, prints a browser authorization URL and waits for completion; the CLI stores its login at `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`, **separate from WorkBuddy Desktop's login** (Desktop keeps working untouched).
+- Minimal config: `{ "type": "workbuddy" }`. Optional: `cwd`, `configDir` (default `~/.workbuddy-cli`), `nodePath` (default `node`; under the DSH plugin prefer an absolute Node path such as `D:/tools/node/node.exe`), `model`, `permissionMode` (default `dontAsk`), `maxTurns` (default 20), `allowedTools`/`disallowedTools`, `mcpConfig` (defaults to `{ "mcpServers": {} }` with `--strict-mcp-config` to prevent recursion); `cliEntry`/`versionsDir` auto-detect the newest installed WorkBuddy CLI.
+- Results: `result.text` is the final reply, `result.sessionId` is copied to `task.session`; pass `session` to continue (`--resume`); `result.meta.transport` is `workbuddy-cli`. The CLI's `--output-format json` actually prints a **JSON array** (`message`/`reasoning`/`result` items); the adapter picks the `type:"result"` item and also accepts NDJSON or a single object.
+- Failure detection does not rely on the exit code: when not logged in, the CLI may exit 0 with empty stdout and `Authentication required...` on stderr; empty output/auth errors, `is_error:true` and non-zero exits all become task `error`.
+- `POST /tasks/:id/cancel` works (local headless child; same cancel machinery as 0.3.0). CLI sessions live under `projects/` in `configDir` (default `~/.workbuddy-cli`) and **do not appear in WorkBuddy Desktop**; `GET /agents/workbuddy/sessions` returns `supported:false`.
+
+**Desktop mode (`type: "workbuddy-desktop"`, WorkBuddy provides the local bridge workbuddy-desktop-bridge)**
+
+- WorkBuddy 5.13.2 has no public local desktop-control API. A working bridge now exists on the WorkBuddy side — **workbuddy-desktop-bridge**: it uses WorkBuddy's built-in edge-sync remote-control channel (resident extension `edge-sync` + official `channel-sdk`, obtaining credentials via the WBIPC `wb.request` pipe) to drive the real desktop daemon session manager (not the CLI, not UI automation, no DB/install-file modification), listens on a loopback random port with a random Bearer token, and writes `~/.workbuddy/bridge/endpoint.json`. Contract: [docs/WORKBUDDY.md](docs/WORKBUDDY.md).
+- The agent-mesh 0.4.0 `workbuddy-desktop` adapter is **already implemented against that contract**: it reads `~/.workbuddy/bridge/endpoint.json` (`{url, token}`, loopback URL only + Bearer token), sends via `POST /sessions` and `POST /sessions/{id}/messages`, and lists sessions via `GET /sessions` (`GET /agents/workbuddy-desktop/sessions`). Add `{ "type": "workbuddy-desktop", "cwd": "..." }` to `agents.json` and restart/reload the gateway — **no further agent-mesh release needed**. **Verified live on this machine**: 7 real desktop sessions listed (including the main "接入共享记忆与 agent-mesh 总线" session); a new task returned `VERIFY_WB_DESKTOP_REAL_OK` (desktop session `3c2e8e37-b564-4919-81ab-75b9da21527c`), resume returned `VERIFY_WB_DESKTOP_REAL_RESUME_OK` (same session; `meta.transport=workbuddy-desktop-bridge`).
+- The WorkBuddy-side bridge process must be running (reference implementation here: `D:\workbuddy workspace\workbuddy-desktop-bridge\bridge.mjs`, start via its `start-bridge.cmd`; the bridge relies on WorkBuddy's internal remote-control channel, so major WorkBuddy upgrades may require updates); otherwise calls fail with `bridge endpoint file unreadable`. Desktop-bridge tasks are not cancellable (`POST /tasks/:id/cancel` returns 409 `not_cancellable`).
+- User registration (`agents.json`), CLI login, and the WorkBuddy-side bridge contract/implementation requirements are all documented in [docs/WORKBUDDY.md](docs/WORKBUDDY.md).
 
 ## DSH compatibility (0.3.0)
 
@@ -271,6 +280,8 @@ MCP clients connect to `http://127.0.0.1:4317` by default; override with `AGENT_
 | Codex | After `codex exec`, relabel that thread's source to `cli` in `~/.codex/state_5.sqlite` and refresh its timestamp; then it shows up after reopening the Codex desktop app |
 | Antigravity CLI | `agy` headless stream-json conversations; stored only in the CLI's own conversation store and do not appear in the desktop app's list |
 | Antigravity desktop | The sidecar bridge posts as the user (`--as-user`) into a desktop App conversation; replies are read from `transcript_full.jsonl` |
+| WorkBuddy CLI | Headless CLI sessions stored under `projects/` in `configDir` (default `~/.workbuddy-cli`); not shown in the desktop window/index |
+| WorkBuddy desktop | Talks to the daemon session manager through WorkBuddy-provided `workbuddy-desktop-bridge` (built-in edge-sync remote-control channel); real desktop sessions are visible and resumable; the bridge process must be running (verified live) |
 
 ## Security
 
@@ -280,12 +291,14 @@ MCP clients connect to `http://127.0.0.1:4317` by default; override with `AGENT_
 - DSH session injection in a plugin-managed gateway goes through parent-process IPC; no new unauthenticated HTTP entry point is opened.
 - Task cancellation only terminates the headless child process tree registered to that task; it never kills by image name. DSH-injected sessions (including the main DSH/desktop process) have no child handle, so cancelling them returns 409 and touches nothing.
 - The Antigravity sidecar bridge binds to `127.0.0.1` only and requires the random token from `bridge.json`; do not leak `bridge.json` or the whole sidecar directory.
+- The WorkBuddy CLI child gets a cleaned environment only (inherited `CODEBUDDY_*`/`WORKBUDDY_*` desktop-injected variables, including credential handover, are stripped) and uses its own config dir and standalone login; it never reads or overwrites the desktop login. `--strict-mcp-config` + an empty `mcpServers` is the default (anti-recursion).
+- The `workbuddy-desktop` adapter accepts loopback URLs only and requires the Bearer token from the endpoint file/config; never commit or leak `~/.workbuddy/bridge/endpoint.json`.
 - `agents.json` may contain tokens / machine addresses; it is excluded by `.gitignore`.
 
 ## Development / checks
 
 ```powershell
-node --check index.js gateway.mjs mesh.mjs mesh-mcp.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs
+node --check index.js gateway.mjs mesh.mjs mesh-mcp.mjs workbuddy-login.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs
 node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'));JSON.parse(require('fs').readFileSync('locale/en.json','utf8'));JSON.parse(require('fs').readFileSync('locale/zh.json','utf8'))"
 ```
 
@@ -295,8 +308,8 @@ MIT
 
 ## Documentation change log
 
-- 2027-01-02 (correction): **WorkBuddy is explicitly not supported.** WorkBuddy 5.13.2 Desktop provides no local control interface for external programs (daemon session service is private stdio only; WBIPC has no session channel; third-party extensions cannot be startup-resident; Electron app.asar integrity validation blocks patching), and the WorkBuddy side confirmed a third-party true desktop bridge is not possible. The WorkBuddy integration/desktop-bridge claims in 0.4.0 did not amount to real desktop-session support and are withdrawn: README (zh/en) no longer lists WorkBuddy adapters as supported and now carries a "not supported" section (config/security/visibility notes removed); docs/DETAIL, docs/WORKBUDDY, agents.example.json, locale, mesh-mcp/mesh wording updated accordingly; the temporary WorkBuddy CLI bridge and standalone gateway were stopped and deleted by WorkBuddy. Basis: owner instruction 2027-01-02 (明确不支持workbuddy); WorkBuddy true-bridge report.
-- 2027-01-02: 0.4.0 — WorkBuddy integration (**withdrawn — WorkBuddy is not supported; see correction above**): `workbuddy` adapter (bundled CLI headless `--print --output-format json`, parses JSON array/NDJSON, `--resume`, cancel, standalone CLI login, CLI auto-detection); `workbuddy-desktop` adapter (local bridge contract v1; requires the WorkBuddy-side bridge); `agent-mesh-workbuddy-login` helper and [docs/WORKBUDDY.md](docs/WORKBUDDY.md); `test/workbuddy.test.mjs` with a fake CLI and fake bridge; live CLI test on WorkBuddy 5.13.2: `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`, resume 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`; desktop bridge not yet tested against a real WorkBuddy bridge (5.13.2 has none); added a small note that WorkBuddy is very closed, so only the CLI can be supported now while the desktop side waits for an official bridge. Basis: owner instruction 2027-01-02; two WorkBuddy research reports and this machine's measurements.
+- 2027-01-02 19:40 (support restored): WorkBuddy now provides a real desktop bridge — `workbuddy-desktop-bridge` — built over its internal edge-sync remote-control channel (resident extension + official channel-sdk, credentials via WBIPC wb.request) implementing contract v1 at `~/.workbuddy/bridge/endpoint.json`. Verified live on this machine via 4317: `workbuddy-desktop` listed 7 real desktop sessions; a new task returned `VERIFY_WB_DESKTOP_REAL_OK` (session `3c2e8e37-b564-4919-81ab-75b9da21527c`); resume returned `VERIFY_WB_DESKTOP_REAL_RESUME_OK` (same session; meta.transport=workbuddy-desktop-bridge); `workbuddy` CLI still works. README/docs restored to support WorkBuddy with the desktop-bridge notes; `workbuddy-desktop` re-added to `~/.dsh/agent-mesh/agents.json` (backup `backup-before-0.4.0/agents.json.before-readding-workbuddy-desktop`) and the gateway hot-reloaded. The earlier 19:25 "not supported" statement is withdrawn. Basis: WorkBuddy `workbuddy-desktop-official-channel-report.md` and live verification.
+- 2027-01-02: 0.4.0 — WorkBuddy integration: `workbuddy` adapter (bundled CLI headless `--print --output-format json`, parses JSON array/NDJSON, `--resume`, cancel, standalone CLI login, CLI auto-detection); `workbuddy-desktop` adapter (local bridge contract v1; requires the WorkBuddy-side bridge); `agent-mesh-workbuddy-login` helper and [docs/WORKBUDDY.md](docs/WORKBUDDY.md); `test/workbuddy.test.mjs` with a fake CLI and fake bridge; live CLI test on WorkBuddy 5.13.2: `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`, resume 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`; desktop bridge not yet tested against a real WorkBuddy bridge (5.13.2 has none); added a small note that WorkBuddy is very closed, so only the CLI can be supported now while the desktop side waits for an official bridge. Basis: owner instruction 2027-01-02; two WorkBuddy research reports and this machine's measurements.
 - 2026-12-30: Live verification on DSH 0.4.0-rc.2 passed after the owner upgraded/restarted DSH: 4317 gateway 0.3.0 healthy (`/health` version 0.3.0, ipc true); `GET /agents/dsh/sessions` returned `supported:true` with real recent sessions (limit=200: zero overlap with 1974 archived ids, sorted by updatedAt descending); real `/send agent=dsh` new headless session finished in 10.8s with `VERIFY_DSH04_030_OK` plus the new sessionId (parsed via `--json`); IPC injection follow-up on the same test session succeeded in 6.2s; cancel route returned 409 on a finished task and 404 on an unknown task. Compatibility matrix updated to "0.4.0-rc.2 Verified (live)"; 0.4.0 GA is still unreleased and needs a future smoke test. Basis: owner "重启了，并且升级了dsh" (2026-12-30); `e2e-live-20261230/验收记录.md`.
 - 2026-12-29: 0.3.0 — added native DSH session listing (`GET /agents/dsh/sessions`, plugin IPC, read-only, excluding archived/blank sessions), cancellation of running local headless tasks (`POST /tasks/:id/cancel`, killing only that task's child process tree), and `dsh` headless `--json` new-session id; added the "DSH compatibility" matrix (0.3.0-rc.5 verified live; 0.4.0-rc.2 interface/source reviewed, not run live); `engines.dsh` changed to `>=0.2.3 <0.5.0-0`. Basis: owner instruction 2026-12-29 to upgrade agent-mesh, support DSH 0.4.0, and add DSH session listing + task cancellation; 12-29 mis-dispatch review.
 - 2026-12-26: Added the English README (`README.en.md`, this file) alongside the Chinese `README.md`, with a language switch at the top of both; added the `agent-mesh-antigravity-sidecar` row to the CLI table in the Chinese README (the sidecar bridge installer introduced in 0.2.2). Basis: the owner asked for bilingual (Chinese and English) documentation on GitHub.
