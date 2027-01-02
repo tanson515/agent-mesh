@@ -25,17 +25,17 @@ const TOOLS = [
   {
     name: 'list_agents',
     description:
-      '列出 agent-mesh 里可用的 agent：本机 DSH/opencode/Hermes/Codex/Antigravity（CLI：antigravity，桌面版：antigravity-desktop）/WorkBuddy（CLI：workbuddy，桌面桥：workbuddy-desktop），以及已配置的远端机器（online/offline）。返回 machine、agents、remotes。',
+      '列出 agent-mesh 里可用的 agent：本机 DSH/opencode/Hermes/Codex/Antigravity（CLI：antigravity，桌面版：antigravity-desktop），以及已配置的远端机器（online/offline）。返回 machine、agents、remotes。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'send_task',
     description:
-      '向某个 agent 发送任务并取回结果。agent 写法：本机直接写名字（opencode/dsh/hermes/codex/antigravity/antigravity-desktop/workbuddy/workbuddy-desktop），跨机写 "机器名/agent"（如 d70/opencode）。默认等到任务结束再返回最终文本；长任务可先 wait=false 拿 taskId，再用 get_task 查询。',
+      '向某个 agent 发送任务并取回结果。agent 写法：本机直接写名字（opencode/dsh/hermes/codex/antigravity/antigravity-desktop），跨机写 "机器名/agent"（如 d70/opencode）。默认等到任务结束再返回最终文本；长任务可先 wait=false 拿 taskId，再用 get_task 查询。',
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: '目标 agent，如 opencode、dsh、hermes、codex、antigravity（CLI）、antigravity-desktop（桌面 App）、workbuddy（WorkBuddy CLI）、workbuddy-desktop（WorkBuddy 桌面桥，需 WorkBuddy 侧提供本地桥）、d70/opencode' },
+        agent: { type: 'string', description: '目标 agent，如 opencode、dsh、hermes、codex、antigravity（CLI）、antigravity-desktop（桌面 App）、d70/opencode' },
         message: { type: 'string', description: '任务内容' },
         session: { type: 'string', description: '可选：续聊的会话 id' },
         waitTurn: {
@@ -62,7 +62,7 @@ const TOOLS = [
   },
   {
     name: 'list_sessions',
-    description: '列出某个 agent 的最近会话（opencode、antigravity-desktop、workbuddy-desktop 支持），用于拿 session id 续聊。',
+    description: '列出某个 agent 的最近会话（opencode、antigravity-desktop 支持），用于拿 session id 续聊。',
     inputSchema: {
       type: 'object',
       properties: {
