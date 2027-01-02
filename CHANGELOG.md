@@ -2,6 +2,15 @@
 
 ## 2027-01-02
 
+### feat: 0.5.0 — 内置 WorkBuddy 桌面桥并随网关自动启停
+
+- **桥纳入包内**：WorkBuddy 真桌面会话桥从 WorkBuddy 侧目录迁入 agent-mesh（`workbuddy-bridge.mjs`，bin `agent-mesh-workbuddy-bridge`，`package.json` files/exports/check 已包含）。仍是契约 v1：经 WorkBuddy 内置 `edge-sync` 常驻扩展 + 官方 `channel-sdk`（经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 真实会话；只监听 `127.0.0.1` 随机端口 + 随机 Bearer token，写 `~/.workbuddy/bridge/endpoint.json`（0600）。新增 `--versions-dir`、`--parent-pid`（父进程消失时桥自清理），默认 `--cwd` 改为用户主目录（由网关显式传节点 `cwd`）。
+- **网关自动启停（gateway.mjs）**：只要 `agents` 配置了 `workbuddy-desktop`（未显式写 `url`/`baseUrl`/`token`、且未关闭自动启动），网关启动后把内置桥作为子进程拉起（参数 `--port 0 --endpoint-file <endpointFile> --parent-pid <网关 pid> --cwd <cwd>`，必要时 `--versions-dir`）；网关退出/重载（IPC shutdown、disconnect、SIGINT/SIGTERM、exit）时停止自己启动的桥并删除桥写出的 endpoint 文件。已有健康外部桥（`GET /health` → `ok:true`）则复用、不重复启动；外部桥退出后自动启动内置桥接管；网关只复用外部桥时不会杀掉它或删它的 endpoint。
+- **可靠性**：桥启动失败（WorkBuddy 桌面未安装/未登录/未运行、脚本缺失等）只记日志并退避重试（5s→10s→…→60s），不影响网关启动和其它 agent；桥 90 秒未就绪会被重启；桥日志前缀 `[workbuddy-bridge]` 写入网关日志（DSH 托管时为 `$DSH_HOME/agent-mesh/logs/gateway.log`）。轮询间隔 1.5s（就绪、外部桥退出接管都很快）。
+- **配置开关**：节点 `bridgeAutoStart:false` 只连外部桥；顶层 `workbuddyBridge.autoStart:false` 全局关闭自动起桥；顶层 `nodePath`/`versionsDir`/`script` 与节点 `bridgeNodePath`/`bridgeCwd`/`versionsDir` 可覆盖桥的 Node 与 WorkBuddy 安装目录。`agents.example.json` 示例增加 `bridgeAutoStart`。
+- **测试**：新增 `test/workbuddy-bridge-auto.test.mjs`（假桥脚本，经真实 `workbuddy-desktop` 适配器调用）：自动起桥并校验子进程参数（`--endpoint-file`/`--cwd`/`--parent-pid`）、列会话/新建/续聊/错误、不重复起桥、网关 shutdown 后桥退出且 endpoint 被删、复用健康外部桥且网关退出不杀它、`bridgeAutoStart:false` 与 `workbuddyBridge.autoStart:false` 不起桥、桥启动失败不影响网关（version 0.5.0）。`test/workbuddy.test.mjs` 的假桥增加 `/health`、适配器节点标 `bridgeAutoStart:false`。`npm run check`、`npm test` 六套全过。
+- **本机真机实测（0.5.0，临时 4399 网关 + 隔离数据目录；未动 4317）**：`live-050-reuse`——网关探测到已有外部桥（57694）并复用（日志 `reusing existing WorkBuddy desktop bridge`），列会话 8 条，新建 `VERIFY_WB050_REUSE_OK`、续聊 `VERIFY_WB050_REUSE_RESUME_OK`（session `43404b3c-29ad-4219-bb72-1b77b34b9e03`），网关退出后外部桥仍存活、endpoint 保留。`live-050-autostart`——停掉外部桥后启动 0.5.0 网关，自动拉起内置桥（子进程为 `repo/workbuddy-bridge.mjs`，父进程即网关，带 `--parent-pid` 等参数；endpoint 换新端口），列 9 条真实桌面会话，新建 `VERIFY_WB050_AUTO_OK`、续聊 `VERIFY_WB050_AUTO_RESUME_OK`（session `f52c5f36-40ae-4199-8138-95caadf33e7f`，`meta.transport=workbuddy-desktop-bridge`、state completed、model hy4.1-flash-free）；网关 IPC shutdown 后内置桥退出（code 0）、endpoint 文件被删。证据：`D:\DSH Workspace\agent-mesh-antigravity\spike-workbuddy-20270102\live-050-reuse.json`、`live-050-autostart.json`。
+- **文档**：README.md/README.en.md（WorkBuddy 章节改为“自带桌面桥并随网关自动启动”，新增配置/开关/要求/风险/实测；概览、安装、会话可见性、安全、变更记录同步）、docs/WORKBUDDY.md（自动启动与生命周期、配置表、运行要求与排错、内置桥实现方式、协议 v1 保留为外部桥参考、验证记录）、docs/DETAIL.md、locale/zh.json、locale/en.json、package.json 描述/关键词/版本 0.5.0。风险：桥依赖 WorkBuddy 内置端云远程控制通道（非公开 OpenAPI），WorkBuddy 大版本升级可能需同步适配。
 ### verified: WorkBuddy 桌面真桥已可用并实测通过（workbuddy-desktop-bridge，官方端云远程控制通道）
 
 - WorkBuddy 侧提供 `workbuddy-desktop-bridge`：利用 WorkBuddy 内置 `edge-sync` 常驻扩展 + 官方 `channel-sdk` 端云远程指令通道（经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 的真实会话管理（非 CLI、非 UI 自动化、不写 `workbuddy.db`/JSONL、不改 `app.asar`），对外实现 `docs/WORKBUDDY.md` 的本地桥契约 v1（`~/.workbuddy/bridge/endpoint.json`）。

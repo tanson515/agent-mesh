@@ -25,8 +25,8 @@
 - **实时看板**：`http://127.0.0.1:4317/dashboard`
 - **DSH 原生会话列表（0.3.0）**：插件托管网关下 `GET /agents/dsh/sessions?limit=20` 返回近期 DSH 会话（排除已归档与空白会话）；独立网关没有 DSH 上下文时返回 `supported:false`。
 - **运行中 headless 任务取消（0.3.0）**：`POST /tasks/:id/cancel` 只取消 agent-mesh 自己启动的本地 headless 子进程任务（`hermes` / `codex` / `antigravity` CLI / `dsh` headless），只终止该任务登记的 child 进程树。
-- **WorkBuddy 接入（0.4.0）**：`workbuddy` 走 WorkBuddy 随附 CLI 的 headless `--print`（新建/续聊/取消）；`workbuddy-desktop` 按 [docs/WORKBUDDY.md](docs/WORKBUDDY.md) 的本地桥契约对接 WorkBuddy 桌面端（WorkBuddy 侧已提供可用桥 `workbuddy-desktop-bridge`，经内置端云远程控制通道 edge-sync，需桥进程运行；本机实测通过，可列/新建/续聊真实桌面会话）。新增 `agent-mesh-workbuddy-login` 登录助手。
-- **零依赖**：只需要 Node 18+，没有第三方 npm 依赖。
+- **WorkBuddy 接入（0.4.0；0.5.0 起自带桌面桥并随网关自动启动）**：`workbuddy` 走 WorkBuddy 随附 CLI 的 headless `--print`（新建/续聊/取消）；`workbuddy-desktop` 按 [docs/WORKBUDDY.md](docs/WORKBUDDY.md) 的本地桥契约 v1 对接 WorkBuddy 桌面端，**agent-mesh 0.5.0 起包内自带桌面桥 `workbuddy-bridge.mjs`（命令 `agent-mesh-workbuddy-bridge`）**：网关在配置了 `workbuddy-desktop` 时自动把桥作为子进程拉起、退出/重载时停止并清理 endpoint 文件；已有健康的外部桥则复用。桥利用 WorkBuddy 内置端云远程控制通道（`edge-sync` + `channel-sdk`，非公开 OpenAPI），需要 WorkBuddy 桌面端已安装、已登录且运行，桥运行需要 Node 20+。新增 `agent-mesh-workbuddy-login` 登录助手。
+- **零依赖**：只需要 Node 18+，没有第三方 npm 依赖（内置 WorkBuddy 桌面桥需要 Node 20+）。
 - **DSH 一体插件**：安装 `@tanson515/agent-mesh` 即包含网关、DSH 会话注入路由、看板、CLI 和 MCP bridge；DSH 加载插件时会自动把网关跑起来。
 
 ## 安装
@@ -47,6 +47,7 @@ dsh plugin add @tanson515/agent-mesh
 - 默认配置在 `$DSH_HOME/agent-mesh/agents.json`（通常 `~/.dsh/agent-mesh/agents.json`），首次会自动生成；任务记录在 `$DSH_HOME/agent-mesh/data/`，日志在 `$DSH_HOME/agent-mesh/logs/gateway.log`
 - 如果配置端口上已经有一个外部 gateway 在运行，插件不会重复启动，并在日志中提示：要使用 DSH IPC 注入，请停掉外部 gateway 后重载插件
 - 卸载/禁用插件时，插件会自动停掉由它启动的 gateway
+- 如果配置了 `workbuddy-desktop`，网关还会自动启动包内自带的 WorkBuddy 桌面桥（见「WorkBuddy 接入」），随网关退出/重载而停止
 
 > 如果 DSH 里已有 `dsh-mesh-inject` 插件，请不要再同时安装它；`dsh-mesh-inject` 已合并进 `@tanson515/agent-mesh`。
 
@@ -126,24 +127,25 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 - 限制：`agentapi` 走命令行，单条消息默认最多 24000 字符（`maxMessageChars` 可调，太大会撞 Windows 32K 限制）；消息不能以 `-` 开头；需要审批的工具会停在 `RUN_STATE_RUNNING` 等人点（超时报错，没有取消接口）；不能指定 `cwd`（新桌面会话默认 `outside-of-project`、`workspaceUris: []`）。
 - sidecar 桥只监听 `127.0.0.1`，每个请求要带 `bridge.json` 里的随机 token；`bridge.json` 位于 `~/.gemini/antigravity/sidecar_data/agent-mesh-bridge/data/bridge.json`，gateway 每次调用重读（端口/token 随 App 重启变化会自动跟上）。
 
-### WorkBuddy 接入（0.4.0 新增）
+### WorkBuddy 接入（0.4.0 新增；0.5.0 起自带桌面桥并随网关自动启动）
 
 > 吐槽一句：WorkBuddy 实在是太封闭了——它桌面端连个像样的本地控制接口都不公开，我们只能利用它内置的端云远程控制通道（edge-sync + channel-sdk）做桥才把真实桌面会话接上。真不容易。
 
 **CLI 模式（`type: "workbuddy"`）**
 
-- 走 WorkBuddy 5.13.2 随附的 headless CLI（`...\resources\app.asar.unpacked\cli\bin\codebuddy`，只带 lite-wb 产物，没有 TUI/Web UI）。先给它单独登录一次：`npx -p @tanson515/agent-mesh@0.4.0 agent-mesh-workbuddy-login`（或在包目录 `node workbuddy-login.mjs`）。助手临时启动 CLI 自己的 `--serve`、打印浏览器授权链接；登录态由 CLI 保存到 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`，**与 WorkBuddy 桌面端登录态分开**，不影响桌面使用。
+- 走 WorkBuddy 5.13.2 随附的 headless CLI（`...\resources\app.asar.unpacked\cli\bin\codebuddy`，只带 lite-wb 产物，没有 TUI/Web UI）。先给它单独登录一次：`npx -p @tanson515/agent-mesh@0.5.0 agent-mesh-workbuddy-login`（或在包目录 `node workbuddy-login.mjs`）。助手临时启动 CLI 自己的 `--serve`、打印浏览器授权链接；登录态由 CLI 保存到 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`，**与 WorkBuddy 桌面端登录态分开**，不影响桌面使用。
 - 最小配置 `{ "type": "workbuddy" }`。可选：`cwd`、`configDir`（默认 `~/.workbuddy-cli`）、`nodePath`（默认 `node`；DSH 插件下建议写 `D:/tools/node/node.exe` 这类绝对路径）、`model`、`permissionMode`（默认 `dontAsk`）、`maxTurns`（默认 20）、`allowedTools`/`disallowedTools`、`mcpConfig`（默认空：`--strict-mcp-config` + `{"mcpServers":{}}`，防止递归）；`cliEntry`/`versionsDir` 不写时自动扫描 WorkBuddy 安装目录里最新版本的 CLI。
 - 结果：`result.text` 是最终回复，`result.sessionId` 写入任务的 `session`，续聊传 `session`（CLI 用 `--resume`）；`result.meta.transport` 为 `workbuddy-cli`。CLI 的 `--output-format json` 实际输出是一个 JSON 数组（含 `message`/`reasoning`/`result` 等元素），适配器取 `type:"result"` 元素，并兼容 NDJSON/单对象。
 - 失败判定不只看 exit code：未登录时 CLI 可能 exit 0、stdout 为空、stderr 写 `Authentication required...`；空输出/认证错误、`is_error:true`、非零退出都会记为任务 `error`。
 - `POST /tasks/:id/cancel` 可用（本地 headless 子进程，复用 0.3.0 的取消机制）。CLI 会话存在 `configDir` 的 `projects/` 下，**不会出现在 WorkBuddy 桌面窗口**；`GET /agents/workbuddy/sessions` 返回 `supported:false`。
 
-**桌面模式（`type: "workbuddy-desktop"`，WorkBuddy 侧已提供本地桥 workbuddy-desktop-bridge）**
+**桌面模式（`type: "workbuddy-desktop"`；0.5.0 起自带桌面桥并随网关自动启动）**
 
-- WorkBuddy 5.13.2 没有公开的本地控制接口，但 WorkBuddy 侧已提供可用桥 **workbuddy-desktop-bridge**：它利用 WorkBuddy 内置的端云远程控制通道（常驻扩展 `edge-sync` + 官方 `channel-sdk`，经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 的真实会话管理（非 CLI、非 UI 自动化、不改数据库/安装文件），监听本机回环随机端口、随机 Bearer token，并写 `~/.workbuddy/bridge/endpoint.json`。协议见 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
-- agent-mesh 0.4.0 的 `workbuddy-desktop` 适配器**已按该契约实现**：读 `~/.workbuddy/bridge/endpoint.json`（`{url, token}`，只允许回环 URL + Bearer token），通过 `POST /sessions`、`POST /sessions/{id}/messages` 向桌面会话发消息并等回复、通过 `GET /sessions` 列会话（`GET /agents/workbuddy-desktop/sessions`）。用户在 `agents.json` 加 `{ "type": "workbuddy-desktop", "cwd": "..." }` 并重启/重载网关即可，**无需再升级 agent-mesh**。**本机实测**：列出 7 条真实桌面会话（含《接入共享记忆与 agent-mesh 总线》等）；新建任务返回 `VERIFY_WB_DESKTOP_REAL_OK`（桌面会话 id `3c2e8e37-b564-4919-81ab-75b9da21527c`），续聊返回 `VERIFY_WB_DESKTOP_REAL_RESUME_OK`（同 session；`meta.transport=workbuddy-desktop-bridge`）。
-- 使用前需 WorkBuddy 侧的桥进程在跑（本机参考实现：`D:\workbuddy workspace\workbuddy-desktop-bridge\bridge.mjs`，可用其 `start-bridge.cmd` 启动；桥依赖 WorkBuddy 内置端云通道，大版本升级可能需跟进）；桥未运行时调用会报 `bridge endpoint file unreadable`。桌面桥任务不支持取消（`POST /tasks/:id/cancel` 返回 409 `not_cancellable`）。
-
+- WorkBuddy 5.13.2 没有公开的本地控制接口，但 agent-mesh 0.5.0 **已内置桌面桥 `workbuddy-bridge.mjs`（命令 `agent-mesh-workbuddy-bridge`）**：它利用 WorkBuddy 内置的端云远程控制通道（常驻扩展 `edge-sync` + 官方 `channel-sdk`，经 WBIPC `wb.request` 取凭证）驱动桌面 daemon 的真实会话管理（非 CLI、非 UI 自动化、不改数据库/安装文件），只听本机回环随机端口、随机 Bearer token，并写 `~/.workbuddy/bridge/endpoint.json`。协议见 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
+- **自动启停**：网关启动时只要 `agents` 里有 `workbuddy-desktop` 节点（未显式配置 `url`/`token`、未关闭自动启动），就会自动把桥作为子进程拉起，网关退出/重载时停止并清理它写的 endpoint 文件；如果端点已有健康的外部桥则直接复用、不重复启动。桥启动失败（WorkBuddy 桌面未安装/未登录/未运行）只记日志并退避重试，不影响网关和其它 agent。WorkBuddy 侧无需再写/启动桥。
+- 配置：最小 `{ "type": "workbuddy-desktop", "cwd": "D:/workbuddy workspace" }`；可选 `endpointFile`（默认 `~/.workbuddy/bridge/endpoint.json`）、`bridgeAutoStart`（默认 true；`false` 只连外部桥）、`versionsDir`、`bridgeNodePath`、`bridgeCwd`、`timeoutMs`；顶层可选 `workbuddyBridge: { "autoStart": true, "nodePath": "...", "versionsDir": "..." }`。显式写 `url`/`baseUrl`/`token` 表示使用外部桥、不自动起桥。也支持单独运行桥：`node workbuddy-bridge.mjs --port 0 --cwd "..."`。
+- 要求与风险：WorkBuddy 桌面端需已安装、已登录且正在运行；桥需要 Node 20+（默认用网关自身运行时，可用 `nodePath` 指定绝对路径）。桥依赖 WorkBuddy 内置端云通道（非公开 OpenAPI），WorkBuddy 大版本升级可能需同步适配；日志在 `$DSH_HOME/agent-mesh/logs/gateway.log`（前缀 `[workbuddy-bridge]`）。桌面桥任务不支持取消（`POST /tasks/:id/cancel` 返回 409 `not_cancellable`）。
+- 本机实测（0.5.0）：4399 临时网关自动启动内置桥（父进程为网关）后列出 9 条真实桌面会话，新建任务返回 `VERIFY_WB050_AUTO_OK`（会话 `f52c5f36-40ae-4199-8138-95caadf33e7f`）、续聊返回 `VERIFY_WB050_AUTO_RESUME_OK`；网关关闭后桥退出、endpoint 被清理。已有健康外部桥时只复用不重复启动（`VERIFY_WB050_REUSE_OK` / `VERIFY_WB050_REUSE_RESUME_OK`，会话 `43404b3c-29ad-4219-bb72-1b77b34b9e03`）。
 > 用户注册（`agents.json` 写法）、CLI 登录、给 WorkBuddy 侧的本地桥协议/实现要求与验收步骤，全部在 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
 
 ## DSH 兼容性（0.3.0）
@@ -282,7 +284,7 @@ MCP 客户端默认连接 `http://127.0.0.1:4317`；可用 `AGENT_MESH_URL`、`A
 | Antigravity CLI | `agy` headless 的 stream-json 会话；只存在 CLI 自己的会话存储里，不出现在桌面 App 列表 |
 | Antigravity 桌面 | sidecar 桥以用户身份 (`--as-user`) 发进桌面 App 的会话；回复读 `transcript_full.jsonl` |
 | WorkBuddy CLI | 随附 CLI 的 headless 会话，存在 `configDir`（默认 `~/.workbuddy-cli`）的 `projects/` 下；不出现在桌面窗口/索引 |
-| WorkBuddy 桌面 | 经 WorkBuddy 侧 `workbuddy-desktop-bridge`（内置端云远程控制通道 edge-sync）调用 daemon 会话管理；真实桌面会话可见、可续聊；桥进程需在跑（实测通过） |
+| WorkBuddy 桌面 | 经 agent-mesh 0.5.0 内置的 `workbuddy-bridge.mjs`（网关自动起停；也可复用健康的外部桥；内置端云远程控制通道 edge-sync）调用 daemon 会话管理；真实桌面会话可见、可续聊（实测通过） |
 
 ## 安全
 
@@ -293,7 +295,7 @@ MCP 客户端默认连接 `http://127.0.0.1:4317`；可用 `AGENT_MESH_URL`、`A
 - 任务取消只终止本任务登记的 headless child 进程树，不按镜像名查杀；DSH 注入会话（含主 DSH/桌面进程）没有 child 句柄，取消会返回 409 而不会 kill 任何东西。
 - Antigravity sidecar 桥只绑 `127.0.0.1` 并要求 `bridge.json` 随机 token；不要让 bridge.json 或整份 sidecar 目录外泄。
 - WorkBuddy CLI 子进程只继承清理后的环境（不继承 `CODEBUDDY_*`/`WORKBUDDY_*` 桌面注入变量，包括凭证交接），使用独立配置目录与独立登录，不读写桌面端登录态；默认 `--strict-mcp-config` + 空 `mcpServers` 防递归。
-- `workbuddy-desktop` 适配器只接受回环 URL 且要求 endpoint 文件/配置里的 Bearer token；不要把 `~/.workbuddy/bridge/endpoint.json` 提交或外泄。
+- `workbuddy-desktop` 适配器只接受回环 URL 且要求 endpoint 文件/配置里的 Bearer token；内置桥只监听 `127.0.0.1` 随机端口、随机 Bearer token、endpoint 文件权限 0600，退出时只清理自己写的 endpoint（复用的外部桥不杀、不删）；不要把 `~/.workbuddy/bridge/endpoint.json` 提交或外泄。
 - `agents.json` 可能含 token / 机器地址，已被 `.gitignore` 排除。
 
 ## 开发 / 校验
@@ -309,6 +311,7 @@ MIT
 
 ## 变更记录
 
+- 2027-01-02：0.5.0 — 内置 WorkBuddy 桌面桥并随网关自动启停：新增 `workbuddy-bridge.mjs`（bin `agent-mesh-workbuddy-bridge`）；网关配置了 `workbuddy-desktop` 时自动起桥、复用健康外部桥、退出/重载清理、失败退避重试，支持 `bridgeAutoStart:false` / `workbuddyBridge.autoStart:false` 开关与 `nodePath`/`versionsDir` 配置；新增 `test/workbuddy-bridge-auto.test.mjs`，`npm test` 六套全过；README/docs 更新内置桥说明、配置与运行要求（依赖 WorkBuddy 内置 edge-sync 通道，非公开 OpenAPI）。依据：老板 2027-01-02 指示「要」；本机 4399 临时网关实测 `VERIFY_WB050_AUTO_OK`/`VERIFY_WB050_AUTO_RESUME_OK`、`VERIFY_WB050_REUSE_OK`/`VERIFY_WB050_REUSE_RESUME_OK`。
 - 2027-01-02 19:40（恢复支持）：WorkBuddy 侧用内置端云远程控制通道（常驻扩展 `edge-sync` + 官方 `channel-sdk`，经 WBIPC `wb.request` 取凭证）实现真桌面桥 `workbuddy-desktop-bridge`（写 `~/.workbuddy/bridge/endpoint.json`，契约 v1）。本机 4317 实测 `workbuddy-desktop`：`/agents/workbuddy-desktop/sessions?limit=10` → supported:true、7 条真实桌面会话；新建任务返回 `VERIFY_WB_DESKTOP_REAL_OK`（session `3c2e8e37-b564-4919-81ab-75b9da21527c`），续聊返回 `VERIFY_WB_DESKTOP_REAL_RESUME_OK`（同 session，meta.transport=workbuddy-desktop-bridge）；`workbuddy` CLI 仍可用。README/文档改回支持 WorkBuddy 并写明桌面桥；`~/.dsh/agent-mesh/agents.json` 重新注册 `workbuddy-desktop`（备份 `backup-before-0.4.0/agents.json.before-readding-workbuddy-desktop`）并热重载网关。此前 19:25 的「明确不支持」声明作废（历史）。依据：WorkBuddy `workbuddy-desktop-official-channel-report.md` 与本机实测。
 - 2027-01-02：0.4.0 — 新增 WorkBuddy 接入：`workbuddy` 适配器（随附 CLI headless `--print --output-format json`，解析 JSON 数组/NDJSON，`--resume` 续聊、取消、独立 CLI 登录、自动探测安装目录）；`workbuddy-desktop` 适配器（按本地桥契约 v1，等 WorkBuddy 侧实现桥）；新增 `agent-mesh-workbuddy-login` 登录助手与 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)；`test/workbuddy.test.mjs` 覆盖假 CLI/假桥；本机 WorkBuddy 5.13.2 真实 CLI 实测 `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`、续聊 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`；桌面桥尚未在真实 WorkBuddy 上实测（5.13.2 无桥）；WorkBuddy 章节加了一句吐槽（其桌面端过于封闭，只能先支持 CLI，桌面端等官方桥）。依据：老板 2027-01-02 指示；WorkBuddy 两轮调研与本机实测。
 - 2026-12-30：0.4.0-rc.2 实机验收通过：本机升级 DSH 到 0.4.0-rc.2 后，4317 网关 0.3.0 正常（`/health` version 0.3.0、ipc true）；`GET /agents/dsh/sessions` supported:true 真实近期会话（limit=200 与 1974 条归档零交集、按 updatedAt 倒序）；真实 `/send agent=dsh` 新 headless 会话 10.8s 返回 `VERIFY_DSH04_030_OK` + 新 sessionId（`--json` 解析）；同测试会话 IPC 注入续聊 6.2s 成功；取消路由对已完成/不存在任务分别 409/404。兼容矩阵更新为「0.4.0-rc.2 已验证（实机）」，0.4.0 正式版未发布仍待未来冒烟。依据：老板 2026-12-30「重启了，并且升级了 dsh」；`e2e-live-20261230/验收记录.md`。

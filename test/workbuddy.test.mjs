@@ -154,6 +154,7 @@ try {
         res.writeHead(code, { 'content-type': 'application/json' })
         res.end(JSON.stringify(obj))
       }
+      if (req.method === 'GET' && url.pathname === '/health') return send(200, { ok: true, transport: 'fake-desktop-bridge' })
       if (req.headers.authorization !== 'Bearer ' + bridgeToken) return send(401, { error: 'unauthorized' })
       if (req.method === 'GET' && url.pathname === '/sessions') {
         const limit = Number(url.searchParams.get('limit') || 20)
@@ -210,8 +211,8 @@ try {
             model: 'config-model',
             allowedTools: 'Read',
           },
-          'workbuddy-desktop': { type: 'workbuddy-desktop', endpointFile, cwd: fakeWorkDir },
-          'wbdesk-broken': { type: 'workbuddy-desktop', endpointFile: path.join(root, 'missing-endpoint.json'), cwd: fakeWorkDir },
+          'workbuddy-desktop': { type: 'workbuddy-desktop', endpointFile, cwd: fakeWorkDir, bridgeAutoStart: false },
+          'wbdesk-broken': { type: 'workbuddy-desktop', endpointFile: path.join(root, 'missing-endpoint.json'), cwd: fakeWorkDir, bridgeAutoStart: false },
         },
         remotes: {},
       },

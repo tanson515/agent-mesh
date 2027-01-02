@@ -1,7 +1,7 @@
 {
   "name": "@tanson515/agent-mesh",
-  "version": "0.4.0",
-  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop), WorkBuddy (CLI or local desktop bridge) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
+  "version": "0.5.0",
+  "description": "Cross-agent, cross-machine task bus: dispatch work to DSH, opencode, Hermes, Codex, Antigravity (CLI or desktop), WorkBuddy (CLI or desktop; bundles the WorkBuddy desktop bridge and auto-starts it with the gateway) or other agents locally or remotely over one HTTP API, with a live dashboard. Includes a DSH plugin that bundles the gateway and starts it automatically.",
   "type": "module",
   "license": "MIT",
   "author": "tanson515",
@@ -18,7 +18,8 @@
     "agent-mesh-gateway": "gateway.mjs",
     "agent-mesh-mcp": "mesh-mcp.mjs",
     "agent-mesh-antigravity-sidecar": "antigravity-sidecar/install.mjs",
-    "agent-mesh-workbuddy-login": "workbuddy-login.mjs"
+    "agent-mesh-workbuddy-login": "workbuddy-login.mjs",
+    "agent-mesh-workbuddy-bridge": "workbuddy-bridge.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -27,7 +28,8 @@
     "./mesh-mcp": "./mesh-mcp.mjs",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./workbuddy-bridge": "./workbuddy-bridge.mjs"
   },
   "files": [
     "index.js",
@@ -43,7 +45,8 @@
     "agents.example.json",
     "start-mesh.ps1",
     "antigravity-sidecar",
-    "workbuddy-login.mjs"
+    "workbuddy-login.mjs",
+    "workbuddy-bridge.mjs"
   ],
   "engines": {
     "node": ">=18",
@@ -51,8 +54,8 @@
   },
   "scripts": {
     "start": "node gateway.mjs",
-    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check workbuddy-login.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
-    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs && node test/headless-cancel.test.mjs && node test/workbuddy.test.mjs",
+    "check": "node --check index.js && node --check gateway.mjs && node --check mesh.mjs && node --check mesh-mcp.mjs && node --check workbuddy-login.mjs && node --check workbuddy-bridge.mjs && node --check antigravity-sidecar/bridge.mjs && node --check antigravity-sidecar/install.mjs",
+    "test": "node test/plugin.test.mjs && node test/opencode.test.mjs && node test/antigravity.test.mjs && node test/headless-cancel.test.mjs && node test/workbuddy.test.mjs && node test/workbuddy-bridge-auto.test.mjs",
     "sidecar:install": "node antigravity-sidecar/install.mjs",
     "sidecar:uninstall": "node antigravity-sidecar/install.mjs --uninstall"
   },

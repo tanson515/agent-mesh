@@ -30,7 +30,7 @@ const TASKS_DIR = path.join(DATA_DIR, 'tasks');
 const DASHBOARD_FILE = path.join(ROOT, 'dashboard.html');
 fs.mkdirSync(TASKS_DIR, { recursive: true });
 
-let VERSION = '0.4.0';
+let VERSION = '0.5.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || VERSION;
 } catch {
@@ -89,6 +89,7 @@ if (typeof process.send === 'function') {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'agent-mesh:shutdown') {
       try {
+        stopWorkbuddyBridges();
         process.exit(0);
       } catch {
         /* ignore */
@@ -106,6 +107,11 @@ if (typeof process.send === 'function') {
   if (IPC_DSH) {
     process.on('disconnect', () => {
       log('parent IPC channel closed, exiting');
+      try {
+        stopWorkbuddyBridges();
+      } catch {
+        /* ignore */
+      }
       process.exit(0);
     });
   }
@@ -1300,6 +1306,266 @@ async function workbuddyDesktopSend(a, task) {
   };
 }
 
+// ---------------------------------------------------------------- WorkBuddy desktop bridge supervisor
+//
+// agent-mesh 0.5.0 起自带 WorkBuddy 真桌面会话桥（workbuddy-bridge.mjs）。
+// 当 agents 中配置了 workbuddy-desktop（未显式指定外部 url/token，且未关闭自动启动）时，
+// 网关负责把包内桥作为子进程拉起，网关退出/重载时停止；无需用户另开 start-bridge.cmd。
+//  - 若 endpoint 文件指向的桥已健康运行（例如用户手动启动的外部桥），直接复用，不重复启动；
+//    之后外部桥若退出，网关会自动启动自带的桥接管。
+//  - 桥启动失败（WorkBuddy 桌面未安装/未登录/未运行等）只记日志并按退避重试，不影响网关与其它 agent。
+//  - 开关：顶层 workbuddyBridge.autoStart（默认 true）；节点 bridgeAutoStart:false 或显式
+//    url/baseUrl/token 时不自动启动；顶层 workbuddyBridge.nodePath / versionsDir / script、
+//    节点 versionsDir / bridgeNodePath / bridgeCwd 可覆盖。
+//  - 依赖 WorkBuddy 内置端云远程控制通道（edge-sync + channel-sdk，非公开 OpenAPI），大版本升级需跟进。
+
+const WB_BRIDGE_DEFAULT_ENDPOINT = path.join(os.homedir(), '.workbuddy', 'bridge', 'endpoint.json');
+const WB_BRIDGE_DEFAULT_SCRIPT = process.env.AGENT_MESH_WB_BRIDGE_SCRIPT || path.join(ROOT, 'workbuddy-bridge.mjs');
+const wbBridges = new Map(); // resolved endpointFile -> state
+let wbBridgeTicker = null;
+let wbBridgeTicking = false;
+
+function readTextFileSafe(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function workbuddyBridgeTargets() {
+  const globalCfg = cfg.workbuddyBridge && typeof cfg.workbuddyBridge === 'object' ? cfg.workbuddyBridge : {};
+  if (globalCfg.autoStart === false) return [];
+  const targets = new Map();
+  for (const [id, a] of Object.entries(cfg.agents || {})) {
+    if (!a || a.type !== 'workbuddy-desktop') continue;
+    if (a.bridgeAutoStart === false) continue;
+    if (a.url || a.baseUrl || a.token) continue; // 显式外部桥，不自动启动
+    const endpointFile = a.endpointFile || WB_BRIDGE_DEFAULT_ENDPOINT;
+    const key = path.resolve(endpointFile);
+    if (targets.has(key)) continue;
+    targets.set(key, {
+      id,
+      endpointFile,
+      cwd: a.bridgeCwd || a.cwd,
+      versionsDir: a.versionsDir || globalCfg.versionsDir,
+      nodePath: a.bridgeNodePath || globalCfg.nodePath,
+      script: globalCfg.script || WB_BRIDGE_DEFAULT_SCRIPT,
+    });
+  }
+  return [...targets.values()];
+}
+
+async function probeWorkbuddyBridge(endpointFile, timeoutMs = 1500) {
+  try {
+    const ep = JSON.parse(fs.readFileSync(endpointFile, 'utf8'));
+    const url = String(ep?.url || ep?.baseUrl || '').replace(/\/+$/, '');
+    if (!url) return null;
+    const u = new URL(url);
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname)) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(url + '/health', { signal: ctrl.signal });
+      if (!r.ok) return null;
+      const j = await r.json().catch(() => null);
+      return j && j.ok === true ? { url, token: ep.token || null } : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function removeManagedWorkbuddyEndpoint(st) {
+  try {
+    const curRaw = readTextFileSafe(st.target.endpointFile);
+    if (curRaw === null || curRaw === st.prevRaw) return;
+    let cur = null;
+    try {
+      cur = JSON.parse(curRaw);
+    } catch {
+      /* corrupt: only remove when it was written by our bridge */
+    }
+    if (st.token && cur && cur.token !== st.token) return; // 已被别的桥覆盖
+    if (st.token && !cur) return;
+    fs.unlinkSync(st.target.endpointFile);
+  } catch {
+    /* ignore */
+  }
+}
+
+function stopWorkbuddyBridges() {
+  if (wbBridgeTicker) {
+    clearInterval(wbBridgeTicker);
+    wbBridgeTicker = null;
+  }
+  for (const st of wbBridges.values()) {
+    st.stopping = true;
+    const child = st.child;
+    st.child = null;
+    if (child && child.exitCode === null && !child.killed) {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+    }
+    removeManagedWorkbuddyEndpoint(st);
+  }
+  wbBridges.clear();
+}
+
+function scheduleWorkbuddyBridgeRetry(st, reason) {
+  st.healthOk = false;
+  st.reusing = false;
+  st.spawnAt = 0;
+  st.failures = (st.failures || 0) + 1;
+  st.backoffMs = st.backoffMs > 0 ? Math.min(st.backoffMs * 2, 60000) : 5000;
+  st.retryAt = Date.now() + st.backoffMs;
+  if (!st.stopping) {
+    log(`WorkBuddy desktop bridge not available (${reason}); retry in ${Math.round(st.backoffMs / 1000)}s`);
+  }
+}
+
+function spawnWorkbuddyBridge(st) {
+  const t = st.target;
+  const env = { ...process.env };
+  if (t.versionsDir) env.WORKBUDDY_VERSIONS_DIR = t.versionsDir;
+  if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
+  const exe = t.nodePath || process.execPath;
+  const args = [t.script, '--port', '0', '--endpoint-file', t.endpointFile, '--parent-pid', String(process.pid)];
+  if (t.cwd) args.push('--cwd', t.cwd);
+  if (t.versionsDir) args.push('--versions-dir', t.versionsDir);
+  st.starting = true;
+  st.spawnAt = Date.now();
+  st.token = null;
+  let child;
+  try {
+    child = spawn(exe, args, { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  } catch (e) {
+    st.starting = false;
+    scheduleWorkbuddyBridgeRetry(st, 'spawn failed: ' + e.message);
+    return;
+  }
+  st.child = child;
+  log('starting bundled WorkBuddy desktop bridge: endpoint=' + t.endpointFile + ' cwd=' + (t.cwd || '(home)'));
+  const pipe = (stream, label) => {
+    if (!stream) return;
+    let buf = '';
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (line.trim()) log(`[${label}] ${line}`);
+      }
+    });
+    stream.on('end', () => {
+      if (buf.trim()) log(`[${label}] ${buf.trim()}`);
+    });
+  };
+  pipe(child.stdout, 'workbuddy-bridge');
+  pipe(child.stderr, 'workbuddy-bridge');
+  child.on('error', (e) => {
+    if (st.child === child) st.child = null;
+    st.starting = false;
+    if (!st.stopping) scheduleWorkbuddyBridgeRetry(st, 'bridge error: ' + (e?.message || e));
+  });
+  child.on('exit', (code, signal) => {
+    if (st.child === child) st.child = null;
+    st.starting = false;
+    if (st.stopping) return;
+    const before = st.token;
+    removeManagedWorkbuddyEndpoint(st);
+    st.token = null;
+    void before;
+    scheduleWorkbuddyBridgeRetry(st, `bridge exited code=${code ?? 'null'} signal=${signal || 'none'}`);
+  });
+}
+
+async function tickWorkbuddyBridges() {
+  if (wbBridgeTicking) return;
+  wbBridgeTicking = true;
+  try {
+    for (const st of wbBridges.values()) {
+      if (st.stopping) continue;
+      const child = st.child;
+      const childAlive = Boolean(child && child.exitCode === null);
+      if (childAlive) {
+        if (st.healthOk) continue;
+        if (Date.now() - st.spawnAt > 90000) {
+          log('bundled WorkBuddy desktop bridge did not become ready in 90s; restarting');
+          try {
+            child.kill();
+          } catch {
+            /* ignore */
+          }
+          continue;
+        }
+        // 只认自己桥写出的 endpoint（内容与启动前不同且健康），避免误把外部桥当成本进程的
+        const rawNow = readTextFileSafe(st.target.endpointFile);
+        if (rawNow === null || rawNow === st.prevRaw) continue;
+        const h = await probeWorkbuddyBridge(st.target.endpointFile);
+        if (h) {
+          st.healthOk = true;
+          st.backoffMs = 0;
+          st.retryAt = 0;
+          st.failures = 0;
+          st.token = h.token;
+          log(`bundled WorkBuddy desktop bridge ready at ${h.url}`);
+        }
+        continue;
+      }
+      if (st.starting) {
+        st.starting = false; // spawn threw asynchronously; retry gate below decides
+      }
+      if (Date.now() < st.retryAt) continue;
+      const existing = await probeWorkbuddyBridge(st.target.endpointFile);
+      if (existing) {
+        st.healthOk = true;
+        if (!st.reusing) {
+          st.reusing = true;
+          log(`reusing existing WorkBuddy desktop bridge at ${existing.url}`);
+        }
+        continue;
+      }
+      spawnWorkbuddyBridge(st);
+    }
+  } finally {
+    wbBridgeTicking = false;
+  }
+}
+
+function startWorkbuddyBridgeSupervisor() {
+  const targets = workbuddyBridgeTargets();
+  if (!targets.length) return;
+  for (const t of targets) {
+    const key = path.resolve(t.endpointFile);
+    wbBridges.set(key, {
+      target: t,
+      child: null,
+      starting: false,
+      stopping: false,
+      healthOk: false,
+      reusing: false,
+      token: null,
+      prevRaw: readTextFileSafe(t.endpointFile),
+      backoffMs: 0,
+      retryAt: 0,
+      failures: 0,
+      spawnAt: 0,
+    });
+  }
+  log('WorkBuddy desktop bridge auto-start enabled: ' + targets.map((t) => t.endpointFile).join(', '));
+  tickWorkbuddyBridges();
+  wbBridgeTicker = setInterval(tickWorkbuddyBridges, 1500);
+  wbBridgeTicker.unref?.();
+}
+
 // ---------------------------------------------------------------- antigravity (CLI: agy headless)
 
 function antigravityTail(s, n = 800) {
@@ -2027,4 +2293,28 @@ server.listen(PORT, HOST, () => {
   log(`agent-mesh ${VERSION} on ${HOST}:${PORT} machine=${MACHINE} token=${TOKEN ? 'set' : 'loopback-only'}`);
   log('agents:', Object.keys(cfg.agents || {}).join(', ') || '(none)');
   log('remotes:', Object.keys(cfg.remotes || {}).join(', ') || '(none)');
+  startWorkbuddyBridgeSupervisor();
+});
+process.on('SIGTERM', () => {
+  try {
+    stopWorkbuddyBridges();
+  } catch {
+    /* ignore */
+  }
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  try {
+    stopWorkbuddyBridges();
+  } catch {
+    /* ignore */
+  }
+  process.exit(0);
+});
+process.on('exit', () => {
+  try {
+    stopWorkbuddyBridges();
+  } catch {
+    /* ignore */
+  }
 });

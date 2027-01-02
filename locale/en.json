@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Agent Mesh",
-    "description": "Cross-agent, cross-machine task bus with a live dashboard, built-in DSH session injection, native DSH session listing and running-task cancellation, plus WorkBuddy (CLI / desktop bridge); bundles and auto-starts the gateway.",
+    "description": "Cross-agent, cross-machine task bus with a live dashboard, built-in DSH session injection, native DSH session listing and running-task cancellation, plus WorkBuddy (CLI / desktop bridge; since 0.5.0 the WorkBuddy desktop bridge is bundled and auto-started with the gateway); bundles and auto-starts the gateway.",
     "detail": "docs/DETAIL.md"
   }
 }

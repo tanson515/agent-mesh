@@ -43,7 +43,8 @@
     },
     "workbuddy-desktop": {
       "type": "workbuddy-desktop",
-      "cwd": "/path/to/workbuddy-workspace"
+      "cwd": "/path/to/workbuddy-workspace",
+      "bridgeAutoStart": true
     }
   },
   "remotes": {}
