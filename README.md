@@ -128,6 +128,8 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 
 ### WorkBuddy 接入（0.4.0 新增）
 
+> 吐槽一句：WorkBuddy 实在是太封闭了——桌面端连个像样的本地控制接口都没有，所以现在只能先把 CLI 接进来；桌面端先把桥协议定好、等 WorkBuddy 官方开放接口才能接。真不是我们不想支持。
+
 **CLI 模式（`type: "workbuddy"`）**
 
 - 走 WorkBuddy 5.13.2 随附的 headless CLI（`...\resources\app.asar.unpacked\cli\bin\codebuddy`，只带 lite-wb 产物，没有 TUI/Web UI）。先给它单独登录一次：`npx -p @tanson515/agent-mesh@0.4.0 agent-mesh-workbuddy-login`（或在包目录 `node workbuddy-login.mjs`）。助手临时启动 CLI 自己的 `--serve`、打印浏览器授权链接；登录态由 CLI 保存到 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`，**与 WorkBuddy 桌面端登录态分开**，不影响桌面使用。
@@ -307,7 +309,7 @@ MIT
 
 ## 变更记录
 
-- 2027-01-02：0.4.0 — 新增 WorkBuddy 接入：`workbuddy` 适配器（随附 CLI headless `--print --output-format json`，解析 JSON 数组/NDJSON，`--resume` 续聊、取消、独立 CLI 登录、自动探测安装目录）；`workbuddy-desktop` 适配器（按本地桥契约 v1，等 WorkBuddy 侧实现桥）；新增 `agent-mesh-workbuddy-login` 登录助手与 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)；`test/workbuddy.test.mjs` 覆盖假 CLI/假桥；本机 WorkBuddy 5.13.2 真实 CLI 实测 `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`、续聊 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`；桌面桥尚未在真实 WorkBuddy 上实测（5.13.2 无桥）。依据：老板 2027-01-02 指示；WorkBuddy 两轮调研与本机实测。
+- 2027-01-02：0.4.0 — 新增 WorkBuddy 接入：`workbuddy` 适配器（随附 CLI headless `--print --output-format json`，解析 JSON 数组/NDJSON，`--resume` 续聊、取消、独立 CLI 登录、自动探测安装目录）；`workbuddy-desktop` 适配器（按本地桥契约 v1，等 WorkBuddy 侧实现桥）；新增 `agent-mesh-workbuddy-login` 登录助手与 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)；`test/workbuddy.test.mjs` 覆盖假 CLI/假桥；本机 WorkBuddy 5.13.2 真实 CLI 实测 `--print` 7.75s → `VERIFY_WB_ADAPTER_20270102_OK`、续聊 5.4s → `VERIFY_WB_ADAPTER_RESUME_OK`；桌面桥尚未在真实 WorkBuddy 上实测（5.13.2 无桥）；WorkBuddy 章节加了一句吐槽（其桌面端过于封闭，只能先支持 CLI，桌面端等官方桥）。依据：老板 2027-01-02 指示；WorkBuddy 两轮调研与本机实测。
 - 2026-12-30：0.4.0-rc.2 实机验收通过：本机升级 DSH 到 0.4.0-rc.2 后，4317 网关 0.3.0 正常（`/health` version 0.3.0、ipc true）；`GET /agents/dsh/sessions` supported:true 真实近期会话（limit=200 与 1974 条归档零交集、按 updatedAt 倒序）；真实 `/send agent=dsh` 新 headless 会话 10.8s 返回 `VERIFY_DSH04_030_OK` + 新 sessionId（`--json` 解析）；同测试会话 IPC 注入续聊 6.2s 成功；取消路由对已完成/不存在任务分别 409/404。兼容矩阵更新为「0.4.0-rc.2 已验证（实机）」，0.4.0 正式版未发布仍待未来冒烟。依据：老板 2026-12-30「重启了，并且升级了 dsh」；`e2e-live-20261230/验收记录.md`。
 - 2026-12-29：0.3.0 — 新增 DSH 原生会话列表（`GET /agents/dsh/sessions`，插件 IPC，只读并排除归档/空白会话）、运行中本地 headless 任务取消（`POST /tasks/:id/cancel`，只杀本任务子进程树）、`dsh` headless `--json` 返回新会话 id；新增「DSH 兼容性」矩阵（0.3.0-rc.5 实机验证；0.4.0-rc.2 接口/源码核对，未实机运行）；`engines.dsh` 改为 `>=0.2.3 <0.5.0-0`。依据：老板 2026-12-29 升级 agent-mesh、兼容 DSH 0.4.0、补齐 DSH 会话列表与任务取消的指示；12-29 派错活复盘。
 - 2026-12-26：新增中英文双语说明：中文版 `README.md`（本文件）与英文版 `README.en.md`，顶部互相提供语言切换；命令表补上 0.2.2 新增的 `agent-mesh-antigravity-sidecar`。依据：老板 2026-12-26「github上需要写中英文双版面的说明」。
