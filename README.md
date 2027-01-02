@@ -146,6 +146,7 @@ DSH 插件默认读取 `$DSH_HOME/agent-mesh/agents.json`（可通过 `AGENT_MES
 - 配置：最小 `{ "type": "workbuddy-desktop", "cwd": "D:/workbuddy workspace" }`；可选 `endpointFile`（默认 `~/.workbuddy/bridge/endpoint.json`）、`bridgeAutoStart`（默认 true；`false` 只连外部桥）、`versionsDir`、`bridgeNodePath`、`bridgeCwd`、`timeoutMs`；顶层可选 `workbuddyBridge: { "autoStart": true, "nodePath": "...", "versionsDir": "..." }`。显式写 `url`/`baseUrl`/`token` 表示使用外部桥、不自动起桥。也支持单独运行桥：`node workbuddy-bridge.mjs --port 0 --cwd "..."`。
 - 要求与风险：WorkBuddy 桌面端需已安装、已登录且正在运行；桥需要 Node 20+（默认用网关自身运行时，可用 `nodePath` 指定绝对路径）。桥依赖 WorkBuddy 内置端云通道（非公开 OpenAPI），WorkBuddy 大版本升级可能需同步适配；日志在 `$DSH_HOME/agent-mesh/logs/gateway.log`（前缀 `[workbuddy-bridge]`）。桌面桥任务不支持取消（`POST /tasks/:id/cancel` 返回 409 `not_cancellable`）。
 - 本机实测（0.5.0）：4399 临时网关自动启动内置桥（父进程为网关）后列出 9 条真实桌面会话，新建任务返回 `VERIFY_WB050_AUTO_OK`（会话 `f52c5f36-40ae-4199-8138-95caadf33e7f`）、续聊返回 `VERIFY_WB050_AUTO_RESUME_OK`；网关关闭后桥退出、endpoint 被清理。已有健康外部桥时只复用不重复启动（`VERIFY_WB050_REUSE_OK` / `VERIFY_WB050_REUSE_RESUME_OK`，会话 `43404b3c-29ad-4219-bb72-1b77b34b9e03`）。
+
 #### WorkBuddy 太封闭了：现在用的是什么、升级会怎样、坏了怎么改
 
 **现在用的是什么（借用 WorkBuddy 的内部远程控制链路，不是公开 API）**
